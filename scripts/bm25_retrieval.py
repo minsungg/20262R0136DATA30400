@@ -1,7 +1,100 @@
+"""BM25 lexical retrieval baseline and experiment-tracking integration."""
+from time import perf_counter
+
 import bm25s
-from .text_utils import get_item_text,get_query_text
+
+from .text_utils import get_item_text, get_query_text
+from .evaluation import evaluate_recall
+from .experiment.runner import ExperimentRun
+
+
 class BM25Retriever:
- def __init__(self,catalog,catalog_ids,k1=1.5,b=0.75):
-  self.ids=list(catalog_ids); toks=bm25s.tokenize([get_item_text(x) for x in catalog],stopwords="en"); self.index=bm25s.BM25(k1=k1,b=b); self.index.index(toks)
- def retrieve(self,queries,top_k=10):
-  toks=bm25s.tokenize([get_query_text(q) for q in queries],stopwords="en"); res,_=self.index.retrieve(toks,corpus=self.ids,k=top_k); return {q["query_id"]:list(res[i]) for i,q in enumerate(queries)}
+    def __init__(self, catalog, catalog_ids, k1=1.5, b=0.75):
+        self.ids = list(catalog_ids)
+        tokens = bm25s.tokenize(
+            [get_item_text(item) for item in catalog], stopwords="en"
+        )
+        self.index = bm25s.BM25(k1=k1, b=b)
+        self.index.index(tokens)
+
+    def retrieve_with_scores(self, queries, top_k=10):
+        """Return ranked item IDs and corresponding BM25 scores per query."""
+        tokens = bm25s.tokenize(
+            [get_query_text(query) for query in queries], stopwords="en"
+        )
+        results, scores = self.index.retrieve(tokens, corpus=self.ids, k=top_k)
+        predictions = {
+            query["query_id"]: list(results[i])
+            for i, query in enumerate(queries)
+        }
+        score_map = {
+            query["query_id"]: [float(score) for score in scores[i]]
+            for i, query in enumerate(queries)
+        }
+        return predictions, score_map
+
+    def retrieve(self, queries, top_k=10):
+        predictions, _ = self.retrieve_with_scores(queries, top_k=top_k)
+        return predictions
+
+
+def run_bm25_experiment(
+    catalog,
+    catalog_ids,
+    validation_queries,
+    qrels,
+    top_k=10,
+    k1=1.5,
+    b=0.75,
+    experiment_root="experiments",
+    experiment_id="BM25",
+    name="BM25_baseline",
+):
+    """Build BM25, retrieve validation queries, and record the complete run.
+
+    Predictions and metrics are validation-only. Test queries should be reserved
+    for the final submission workflow, not used for experiment selection.
+    """
+    config = {
+        "experiment_id": experiment_id,
+        "name": name,
+        "architecture": "sparse_retrieval",
+        "training_method": "none",
+        "retriever": "BM25",
+        "k1": k1,
+        "b": b,
+        "top_k": top_k,
+        "evaluation_split": "validation",
+        "num_catalog_items": len(catalog),
+        "num_validation_queries": len(validation_queries),
+    }
+
+    with ExperimentRun(config, experiment_root=experiment_root) as run:
+        run.logger.info("Building BM25 index")
+        index_start = perf_counter()
+        retriever = BM25Retriever(catalog, catalog_ids, k1=k1, b=b)
+        index_build_time = perf_counter() - index_start
+        run.logger.info("BM25 index built in %.3f sec", index_build_time)
+
+        run.logger.info("Retrieving validation candidates")
+        retrieval_start = perf_counter()
+        predictions, scores = retriever.retrieve_with_scores(
+            validation_queries, top_k=top_k
+        )
+        inference_time = perf_counter() - retrieval_start
+
+        metrics = evaluate_recall(predictions, qrels, k=top_k)
+        metrics.update({
+            "index_build_time_sec": round(index_build_time, 3),
+            "inference_time_sec": round(inference_time, 3),
+            "inference_time_per_query_sec": round(
+                inference_time / max(len(validation_queries), 1), 6
+            ),
+        })
+        run.log_metrics(metrics)
+        run.save_predictions(predictions, scores)
+        run.record["index_build_time_sec"] = round(index_build_time, 3)
+        run.record["inference_time_sec"] = round(inference_time, 3)
+        run.logger.info("BM25 experiment complete: %s", metrics)
+
+    return predictions, metrics
