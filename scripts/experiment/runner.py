@@ -51,7 +51,6 @@ class ExperimentRun:
         write_json(self.run_dir / "config.json", self.config)
         self.logger.info("Experiment started | run_id=%s", self.run_id)
         self.logger.info("Configuration snapshot written")
-        append_registry(self.root, self.record)
 
     def log_metrics(self, metrics: dict[str, Any]) -> None:
         self.record.update(metrics)
