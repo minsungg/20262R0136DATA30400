@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Local experiment artifacts (kept on the machine / backed up separately)
+experiments/runs/*/log.txt
+experiments/runs/*/predictions.csv
+
+# Model and embedding artifacts
+outputs/
+models/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.npy
+*.npz
+
+# Generated submissions
+2022320319_final.csv
+
+# Local environment
+.env
+.venv/
+venv/
