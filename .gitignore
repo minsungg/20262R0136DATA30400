@@ -3,9 +3,6 @@ __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 
-# Local experiment artifacts (kept on the machine / backed up separately)
-experiments/runs/*/log.txt
-experiments/runs/*/predictions.csv
 
 # Model and embedding artifacts
 outputs/
