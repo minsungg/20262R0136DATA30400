@@ -24,4 +24,4 @@ def append_registry(root: Path, record: dict[str, Any]) -> None:
             writer.writeheader()
         writer.writerow(row)
     with jsonl_path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False, default=str) + "\\n")
+        f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
