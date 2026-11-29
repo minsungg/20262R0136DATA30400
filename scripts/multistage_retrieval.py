@@ -107,6 +107,7 @@ def run_multistage_experiment(
     learning_rate=2e-5,
     max_length=256,
     rerank_batch_size=32,
+    validation_query_limit=100,
     experiment_root="experiments",
 ):
     """Train one reranker and evaluate it behind a BM25+dense candidate stage."""
@@ -114,6 +115,11 @@ def run_multistage_experiment(
 
     model_name = model_name or BASE_MODEL_NAME
     selected_train = list(train_queries[:max_train_queries]) if max_train_queries else list(train_queries)
+    selected_validation = (
+        list(validation_queries[:validation_query_limit])
+        if validation_query_limit
+        else list(validation_queries)
+    )
     config = {
         "experiment_id": "MULTISTAGE",
         "name": f"{architecture}_{objective}",
@@ -128,6 +134,7 @@ def run_multistage_experiment(
         "reranker": architecture,
         "token_embedding_cache": False,
         "max_train_queries": len(selected_train),
+        "validation_query_limit": len(selected_validation),
         "negative_count": negatives,
         "epochs": epochs,
         "batch_size": batch_size,
@@ -172,7 +179,7 @@ def run_multistage_experiment(
 
         run.logger.info("Generating validation candidates")
         candidate_started = time.perf_counter()
-        candidates = retriever.generate_candidates(validation_queries)
+        candidates = retriever.generate_candidates(selected_validation)
         candidate_generation_time = time.perf_counter() - candidate_started
         candidate_predictions = {
             qid: item_ids for qid, item_ids in candidates.items()
@@ -184,7 +191,7 @@ def run_multistage_experiment(
         run.logger.info("Reranking %d candidates per query", candidate_k)
         rerank_started = time.perf_counter()
         predictions, scores = retriever.rerank(
-            validation_queries, candidates, top_k=top_k
+            selected_validation, candidates, top_k=top_k
         )
         rerank_time = time.perf_counter() - rerank_started
         metrics = evaluate_recall(predictions, qrels_val, k=top_k, show_progress=False)
@@ -198,8 +205,9 @@ def run_multistage_experiment(
             "rerank_time_sec": round(rerank_time, 3),
             "inference_time_sec": round(candidate_generation_time + rerank_time, 3),
             "inference_time_per_query_sec": round(
-                (candidate_generation_time + rerank_time) / max(len(validation_queries), 1), 6
+                (candidate_generation_time + rerank_time) / max(len(selected_validation), 1), 6
             ),
+            "n_validation_queries": len(selected_validation),
         })
         run.log_metrics(metrics)
         run.save_predictions(predictions, scores)
