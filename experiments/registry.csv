@@ -1,0 +1,2 @@
+run_id,experiment_id,name,status,started_at,finished_at,git_commit,architecture,training_method,Recall@10,inference_time_sec,training_time_sec,run_dir
+20261129_060043_BM25_BM25_baseline_7f828c,BM25,BM25_baseline,completed,2026-11-29T06:00:43+00:00,2026-11-29T06:00:50+00:00,db8832391786a080eef498d9262cf4ee204c1e5b,sparse_retrieval,none,0.2625,3.632,,experiments/runs/20261129_060043_BM25_BM25_baseline_7f828c
