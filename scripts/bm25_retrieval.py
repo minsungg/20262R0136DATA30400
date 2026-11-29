@@ -97,4 +97,4 @@ def run_bm25_experiment(
         run.record["inference_time_sec"] = round(inference_time, 3)
         run.logger.info("BM25 experiment complete: %s", metrics)
 
-    return predictions, metrics
+    return predictions, metrics, retriever
