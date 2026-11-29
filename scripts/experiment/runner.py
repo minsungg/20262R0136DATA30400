@@ -71,7 +71,7 @@ class ExperimentRun:
         self.record["elapsed_sec"] = round(time.perf_counter() - self.start_clock, 3)
         if error:
             self.record["error"] = error
-            self.logger.exception("Experiment failed: %s", error)
+            self.logger.error("Experiment failed: %s", error)
         else:
             self.logger.info("Experiment finished | status=%s | elapsed_sec=%s", status, self.record["elapsed_sec"])
         write_json(self.run_dir / "summary.json", self.record)
