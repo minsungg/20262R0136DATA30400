@@ -136,7 +136,7 @@ class _LTRDataset(Dataset):
         return self.examples[index]
 
 
-def _sample_examples(train_queries, catalog, negatives=4, seed=42):
+def _sample_examples(train_queries, catalog, negatives=4, seed=42, hard_negative_candidates=None):
     rng = random.Random(seed)
     lookup = {item["item_id"]: get_item_text(item) for item in catalog}
     item_ids = list(lookup)
@@ -145,8 +145,17 @@ def _sample_examples(train_queries, catalog, negatives=4, seed=42):
         positive_id = query["item_id"]
         if positive_id not in lookup:
             continue
-        negative_pool = [item_id for item_id in item_ids if item_id != positive_id]
-        negative_ids = rng.sample(negative_pool, min(negatives, len(negative_pool)))
+        hard_pool = [item_id for item_id in (hard_negative_candidates or {}).get(query["query_id"], []) if item_id != positive_id and item_id in lookup]
+        if hard_pool:
+            negative_ids = rng.sample(hard_pool, min(negatives, len(hard_pool)))
+        else:
+            negative_ids = []
+            seen = {positive_id}
+            while len(negative_ids) < min(negatives, len(item_ids) - 1):
+                item_id = rng.choice(item_ids)
+                if item_id not in seen:
+                    seen.add(item_id)
+                    negative_ids.append(item_id))
         examples.append(
             (
                 get_query_text(query),
@@ -182,10 +191,11 @@ def train_ltr(
     learning_rate=2e-5,
     max_length=256,
     seed=42,
+    hard_negative_candidates=None,
 ):
     if objective not in OBJECTIVES:
         raise ValueError(f"Unsupported objective: {objective}")
-    examples = _sample_examples(train_queries, catalog, negatives, seed)
+    examples = _sample_examples(train_queries, catalog, negatives, seed, hard_negative_candidates)
     if not examples:
         raise ValueError("No valid training examples were created")
 
