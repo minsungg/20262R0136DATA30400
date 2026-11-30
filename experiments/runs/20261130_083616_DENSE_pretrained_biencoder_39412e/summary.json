@@ -1,0 +1,18 @@
+{
+  "run_id": "20261130_083616_DENSE_pretrained_biencoder_39412e",
+  "experiment_id": "DENSE",
+  "name": "pretrained_biencoder",
+  "status": "completed",
+  "started_at": "2026-11-30T08:36:16+00:00",
+  "git_commit": "05f64f23e11edd668a3b5ef640225d9fb6e29248",
+  "run_dir": "experiments/runs/20261130_083616_DENSE_pretrained_biencoder_39412e",
+  "architecture": "biencoder",
+  "training_method": "none",
+  "Recall@10": 0.22,
+  "n_queries": 2000,
+  "index_build_time_sec": 113.78,
+  "inference_time_sec": 10.16,
+  "inference_time_per_query_sec": 0.00508,
+  "finished_at": "2026-11-30T08:38:20+00:00",
+  "elapsed_sec": 123.964
+}
