@@ -84,7 +84,7 @@ class LTRModel(nn.Module):
         return max_similarity.sum(dim=-1) / qmask.sum(dim=-1).clamp(min=1)
 
     @torch.no_grad()
-    def score_candidate_groups(self, query_texts, candidate_texts, batch_size=64, desc="Reranking"):
+    def score_candidate_groups(self, query_texts, candidate_texts, batch_size=64, desc=None):
         """Score many query-candidate groups using globally batched pair inference.
 
         Args:
@@ -106,7 +106,7 @@ class LTRModel(nn.Module):
             flat_items.extend(items)
 
         all_scores = []
-        for start in tqdm(range(0, len(flat_items), batch_size), desc=desc, unit="pair batch"):
+        for start in tqdm(range(0, len(flat_items), batch_size), desc=desc, unit="pair batch", disable=desc is None):
             end = min(start + batch_size, len(flat_items))
             scores = self.score_pairs(flat_queries[start:end], flat_items[start:end])
             all_scores.extend(scores.float().cpu().tolist())
