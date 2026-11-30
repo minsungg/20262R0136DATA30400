@@ -155,7 +155,7 @@ def _sample_examples(train_queries, catalog, negatives=4, seed=42, hard_negative
                 item_id = rng.choice(item_ids)
                 if item_id not in seen:
                     seen.add(item_id)
-                    negative_ids.append(item_id))
+                    negative_ids.append(item_id)
         examples.append(
             (
                 get_query_text(query),
