@@ -11,6 +11,7 @@ import torch
 from torch import nn
 from torch.utils.data import Dataset
 from transformers import AutoTokenizer, AutoModel
+from tqdm.auto import tqdm
 
 from .config import DEVICE, BASE_MODEL_NAME
 from .text_utils import get_item_text, get_query_text
@@ -165,7 +166,14 @@ def train_ltr(
     for epoch in range(epochs):
         random.Random(seed + epoch).shuffle(examples)
         model.train()
-        for start in range(0, len(examples), batch_size):
+        batches = range(0, len(examples), batch_size)
+        progress = tqdm(
+            batches,
+            desc=f"Epoch {epoch + 1}/{epochs}",
+            unit="batch",
+        )
+
+        for start in progress:
             batch = examples[start : start + batch_size]
             query_texts, item_texts = [], []
             group_size = 1 + len(batch[0][2])
@@ -178,5 +186,6 @@ def train_ltr(
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
+            progress.set_postfix(loss=f"{loss.item():.4f}")
 
     return model, round(time.perf_counter() - started, 3)
