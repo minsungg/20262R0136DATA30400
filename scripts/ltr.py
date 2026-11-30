@@ -84,6 +84,36 @@ class LTRModel(nn.Module):
         return max_similarity.sum(dim=-1) / qmask.sum(dim=-1).clamp(min=1)
 
     @torch.no_grad()
+    def score_candidate_groups(self, query_texts, candidate_texts, batch_size=64, desc="Reranking"):
+        """Score many query-candidate groups using globally batched pair inference.
+
+        Args:
+            query_texts: one query string per group.
+            candidate_texts: list of item-text lists, one per query.
+            batch_size: number of query-item pairs per forward pass.
+        Returns:
+            A list of score lists aligned with candidate_texts.
+        """
+        if len(query_texts) != len(candidate_texts):
+            raise ValueError("query_texts and candidate_texts must have equal lengths")
+        self.eval()
+        offsets, flat_queries, flat_items = [], [], []
+        cursor = 0
+        for query_text, items in zip(query_texts, candidate_texts):
+            offsets.append((cursor, cursor + len(items)))
+            cursor += len(items)
+            flat_queries.extend([query_text] * len(items))
+            flat_items.extend(items)
+
+        all_scores = []
+        for start in tqdm(range(0, len(flat_items), batch_size), desc=desc, unit="pair batch"):
+            end = min(start + batch_size, len(flat_items))
+            scores = self.score_pairs(flat_queries[start:end], flat_items[start:end])
+            all_scores.extend(scores.float().cpu().tolist())
+
+        return [all_scores[start:end] for start, end in offsets]
+
+    @torch.no_grad()
     def score_candidates(self, query_text, item_texts, batch_size=32):
         self.eval()
         scores = []
