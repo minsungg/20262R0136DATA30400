@@ -1,4 +1,6 @@
-"""Two-stage retrieval: BM25 candidate generation followed by dense ranking."""
+"""Multi-stage retrieval pipelines: BM25 -> dense, and IVF-ANN -> BM25 -> LTR."""
+
+from .ann_retrieval import IVFANNRetriever, BM25CandidateReranker, ANNThenBM25Retriever
 import time
 import torch
 
