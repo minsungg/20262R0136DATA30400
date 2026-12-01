@@ -1,0 +1,7 @@
+2026-12-01 10:52:04,345 | INFO | Experiment started | run_id=20261201_105204_LTR_crossencoder_pairwise_IVFANN_BM25_5613fa
+2026-12-01 10:52:04,346 | INFO | Configuration snapshot written
+2026-12-01 10:52:04,346 | INFO | Training crossencoder (pairwise) using ANN -> BM25 hard negatives
+2026-12-01 11:13:04,725 | INFO | Metrics: {'Recall@10': 0.238, 'n_queries': 2000, 'ann_candidate_recall': 0.798, 'candidate_recall': 0.294, 'training_time_sec': 883.856, 'reranking_time_sec': 375.521, 'reranking_time_per_query_sec': 0.18776, 'train_ann_retrieval_time_sec': 158.803, 'train_bm25_mining_time_sec': 671.469}
+2026-12-01 11:13:04,749 | INFO | Predictions saved: experiments/runs/20261201_105204_LTR_crossencoder_pairwise_IVFANN_BM25_5613fa/predictions.csv
+2026-12-01 11:13:04,750 | INFO | LTR experiment completed: {'Recall@10': 0.238, 'n_queries': 2000, 'ann_candidate_recall': 0.798, 'candidate_recall': 0.294, 'training_time_sec': 883.856, 'reranking_time_sec': 375.521, 'reranking_time_per_query_sec': 0.18776, 'train_ann_retrieval_time_sec': 158.803, 'train_bm25_mining_time_sec': 671.469}
+2026-12-01 11:13:04,750 | INFO | Experiment finished | status=completed | elapsed_sec=1260.409
