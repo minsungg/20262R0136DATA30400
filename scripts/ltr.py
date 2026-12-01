@@ -200,6 +200,9 @@ def train_ltr(
         raise ValueError("No valid training examples were created")
 
     model = LTRModel(architecture, model_name, max_length).to(DEVICE)
+    # Explicitly enable gradients for all model parameters, even if a prior context
+    # or loading configuration left some parameters frozen.
+    model.requires_grad_(True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
     started = time.perf_counter()
 
@@ -221,11 +224,14 @@ def train_ltr(
                 query_texts.extend([query_text] * (1 + len(negative_texts)))
                 item_texts.extend([positive_text] + negative_texts)
 
-            scores = model.score_pairs(query_texts, item_texts).view(len(batch), group_size)
-            loss = _objective_loss(scores, objective)
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+            # Explicitly re-enable autograd in case the caller notebook is inside
+            # a no-grad context. Training forward/backward must build a graph.
+            with torch.enable_grad():
+                scores = model.score_pairs(query_texts, item_texts).view(len(batch), group_size)
+                loss = _objective_loss(scores, objective)
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
             progress.set_postfix(loss=f"{loss.item():.4f}")
 
     return model, round(time.perf_counter() - started, 3)
