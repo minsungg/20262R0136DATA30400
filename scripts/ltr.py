@@ -226,7 +226,9 @@ def train_ltr(
 
             # Explicitly re-enable autograd in case the caller notebook is inside
             # a no-grad context. Training forward/backward must build a graph.
-            with torch.enable_grad():
+            # enable_grad alone does not override inference_mode, which can disable
+            # autograd graph construction even when parameters require gradients.
+            with torch.inference_mode(False), torch.enable_grad():
                 scores = model.score_pairs(query_texts, item_texts).view(len(batch), group_size)
                 loss = _objective_loss(scores, objective)
                 optimizer.zero_grad()
