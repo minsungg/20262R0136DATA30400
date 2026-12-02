@@ -167,7 +167,7 @@ def run_bm25_grid_experiment(
             run_name = f"BM25_{method}_k1-{k1}_b-{b}"
             key = (method, k1, b)
 
-            predictions, metrics, retriever = run_bm25_experiment(
+            _, metrics, _ = run_bm25_experiment(
                 catalog=catalog,
                 catalog_ids=catalog_ids,
                 validation_queries=validation_queries,
@@ -180,10 +180,9 @@ def run_bm25_grid_experiment(
                 experiment_id=experiment_id,
                 name=run_name,
             )
-            results[key] = {
-                "predictions": predictions,
-                "metrics": metrics,
-                "retriever": retriever,
-            }
+            # Predictions are already persisted by ExperimentRun. Keep only
+            # compact metrics here so multiple full-catalog indexes/results
+            # are not retained in memory across grid runs.
+            results[key] = metrics
 
     return results
