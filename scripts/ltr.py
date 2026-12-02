@@ -140,6 +140,135 @@ class LateInteractionItemCache:
             self.connection = None
 
 
+class BiEncoderEmbeddingCache:
+    """Persistent cache for normalized, projected BiEncoder embeddings.
+
+    The fingerprint includes both the frozen encoder and trained projection
+    head, so embeddings are reused only for the exact same trained model.
+    Query and item vectors are stored separately as float16 SQLite blobs.
+    """
+
+    def __init__(self, model, cache_dir="cache/biencoder"):
+        self.model = model
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.fingerprint = self._model_fingerprint()
+        self.db_path = self.cache_dir / f"{self.fingerprint}.sqlite"
+        self.connection = sqlite3.connect(str(self.db_path))
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS embeddings (
+                role TEXT NOT NULL,
+                text_hash TEXT NOT NULL,
+                vector_dim INTEGER NOT NULL,
+                embedding BLOB NOT NULL,
+                PRIMARY KEY (role, text_hash)
+            )
+            """
+        )
+        self.connection.commit()
+
+    def _model_fingerprint(self):
+        digest = hashlib.sha256()
+        digest.update(str(self.model.tokenizer.name_or_path).encode("utf-8"))
+        digest.update(str(self.model.max_length).encode("utf-8"))
+        digest.update(str(self.model.projection_dim).encode("utf-8"))
+        digest.update(b"biencoder_projected_normalized_fp16_v1")
+        for prefix, module in (
+            ("encoder", self.model.encoder),
+            ("projection", self.model.projection),
+        ):
+            for name, tensor in sorted(module.state_dict().items()):
+                digest.update(f"{prefix}.{name}".encode("utf-8"))
+                raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy()
+                digest.update(raw.tobytes())
+        return digest.hexdigest()[:24]
+
+    @staticmethod
+    def _text_hash(text):
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    @torch.no_grad()
+    def get_many(self, texts, role, batch_size=256, desc=None):
+        if role not in ("query", "item"):
+            raise ValueError("role must be 'query' or 'item'")
+        hashes = [self._text_hash(text) for text in texts]
+        found = {}
+
+        for text_hash in set(hashes):
+            row = self.connection.execute(
+                "SELECT vector_dim, embedding FROM embeddings "
+                "WHERE role = ? AND text_hash = ?",
+                (role, text_hash),
+            ).fetchone()
+            if row is not None:
+                vector_dim, blob = row
+                array = np.frombuffer(blob, dtype=np.float16).reshape(
+                    vector_dim
+                ).copy()
+                found[text_hash] = torch.from_numpy(array).to(
+                    device=DEVICE, dtype=torch.float32
+                )
+
+        missing_by_hash = {}
+        for text, text_hash in zip(texts, hashes):
+            if text_hash not in found:
+                missing_by_hash.setdefault(text_hash, text)
+        missing = list(missing_by_hash.items())
+
+        if missing:
+            print(
+                f"BiEncoder {role} cache: encoding {len(missing)} new "
+                f"text(s); {len(found)} already cached."
+            )
+
+        iterator = range(0, len(missing), batch_size)
+        for start in tqdm(
+            iterator,
+            desc=desc or f"BiEncoder {role} cache",
+            unit="batch",
+            disable=desc is None,
+        ):
+            batch = missing[start : start + batch_size]
+            batch_texts = [text for _, text in batch]
+            cls, _, _ = self.model._encode(batch_texts)
+            vectors = nn.functional.normalize(
+                self.model.projection(cls), p=2, dim=-1
+            )
+            vectors_cpu = vectors.detach().to(
+                device="cpu", dtype=torch.float16
+            ).contiguous()
+
+            for offset, (text_hash, _) in enumerate(batch):
+                array = vectors_cpu[offset].numpy()
+                self.connection.execute(
+                    """
+                    INSERT OR REPLACE INTO embeddings
+                    (role, text_hash, vector_dim, embedding)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        role,
+                        text_hash,
+                        int(array.shape[0]),
+                        sqlite3.Binary(array.tobytes()),
+                    ),
+                )
+                found[text_hash] = vectors_cpu[offset].to(
+                    device=DEVICE, dtype=torch.float32
+                )
+            self.connection.commit()
+
+        if not hashes:
+            return torch.empty((0, self.model.projection_dim), device=DEVICE)
+        return torch.stack([found[text_hash] for text_hash in hashes], dim=0)
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+
 class LTRModel(nn.Module):
     def __init__(
         self,
@@ -198,6 +327,7 @@ class LTRModel(nn.Module):
                 nn.Linear(self.head_hidden_dim, 1),
             )
         self._lateinteraction_cache = None
+        self._biencoder_cache = None
 
     def _encode(self, texts):
         tokens = self.tokenizer(
@@ -355,36 +485,49 @@ class LTRModel(nn.Module):
 
     @torch.no_grad()
     def _score_biencoder_candidate_groups(
-        self, query_texts, candidate_texts, batch_size=256, desc=None
+        self, query_texts, candidate_texts, batch_size=256, desc=None,
+        use_cache=True, cache_dir="cache/biencoder",
     ):
-        """Encode each unique query/item once, then score candidates by dot product."""
+        """Score groups with persistent query/item embedding caches."""
         self.eval()
         if len(query_texts) != len(candidate_texts):
             raise ValueError("query_texts and candidate_texts must have equal lengths")
 
-        # Preserve candidate order while avoiding repeated item encoding across queries.
         unique_items = list(dict.fromkeys(
             item for items in candidate_texts for item in items
         ))
         item_to_index = {text: index for index, text in enumerate(unique_items)}
 
-        def encode_cls(texts, label):
-            chunks = []
-            iterator = range(0, len(texts), batch_size)
-            for start in tqdm(
-                iterator, desc=label, unit="batch", disable=desc is None
-            ):
-                cls, _, _ = self._encode(texts[start : start + batch_size])
-                vectors = nn.functional.normalize(
-                    self.projection(cls), p=2, dim=-1
+        if use_cache:
+            if self._biencoder_cache is None:
+                self._biencoder_cache = BiEncoderEmbeddingCache(
+                    self, cache_dir=cache_dir
                 )
-                chunks.append(vectors)
-            if not chunks:
-                return torch.empty((0, self.projection_dim), device=DEVICE)
-            return torch.cat(chunks, dim=0)
+            query_vectors = self._biencoder_cache.get_many(
+                query_texts, role="query", batch_size=batch_size,
+                desc="BiEncoder query cache",
+            )
+            item_vectors = self._biencoder_cache.get_many(
+                unique_items, role="item", batch_size=batch_size,
+                desc="BiEncoder item cache",
+            )
+        else:
+            def encode_cls(texts, label):
+                chunks = []
+                for start in tqdm(
+                    range(0, len(texts), batch_size),
+                    desc=label, unit="batch", disable=desc is None,
+                ):
+                    cls, _, _ = self._encode(texts[start : start + batch_size])
+                    chunks.append(nn.functional.normalize(
+                        self.projection(cls), p=2, dim=-1
+                    ))
+                if not chunks:
+                    return torch.empty((0, self.projection_dim), device=DEVICE)
+                return torch.cat(chunks, dim=0)
 
-        query_vectors = encode_cls(query_texts, "Bi-Encoder query encoding")
-        item_vectors = encode_cls(unique_items, "Bi-Encoder item encoding")
+            query_vectors = encode_cls(query_texts, "Bi-Encoder query encoding")
+            item_vectors = encode_cls(unique_items, "Bi-Encoder item encoding")
 
         results = []
         for query_vector, items in zip(query_vectors, candidate_texts):
@@ -403,7 +546,7 @@ class LTRModel(nn.Module):
     @torch.no_grad()
     def score_candidate_groups(
         self, query_texts, candidate_texts, batch_size=64, desc=None,
-        use_cache=True, cache_dir="cache/lateinteraction",
+        use_cache=True, cache_dir="cache",
     ):
         """Score many query-candidate groups using globally batched pair inference.
 
@@ -419,12 +562,13 @@ class LTRModel(nn.Module):
         self.eval()
         if self.architecture == "biencoder":
             return self._score_biencoder_candidate_groups(
-                query_texts, candidate_texts, batch_size=batch_size, desc=desc
+                query_texts, candidate_texts, batch_size=batch_size, desc=desc,
+                use_cache=use_cache, cache_dir=str(Path(cache_dir) / "biencoder"),
             )
         if self.architecture == "lateinteraction" and use_cache:
             return self._score_lateinteraction_candidate_groups(
                 query_texts, candidate_texts, batch_size=batch_size,
-                desc=desc, cache_dir=cache_dir,
+                desc=desc, cache_dir=str(Path(cache_dir) / "lateinteraction"),
             )
         offsets, flat_queries, flat_items = [], [], []
         cursor = 0
