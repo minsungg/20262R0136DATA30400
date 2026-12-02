@@ -5,6 +5,9 @@ precomputed or persisted.
 """
 import random
 import time
+import hashlib
+import sqlite3
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -21,6 +24,123 @@ ARCHITECTURES = ("biencoder", "crossencoder", "lateinteraction")
 OBJECTIVES = ("pointwise", "pairwise", "listwise")
 
 
+class LateInteractionItemCache:
+    """Persistent cache for normalized item token embeddings.
+
+    The cache is scoped to the exact trained encoder weights and max sequence
+    length. Query token embeddings are always computed at inference time.
+    """
+
+    def __init__(self, model, cache_dir="cache/lateinteraction"):
+        self.model = model
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.fingerprint = self._model_fingerprint()
+        self.db_path = self.cache_dir / f"{self.fingerprint}.sqlite"
+        self.connection = sqlite3.connect(str(self.db_path))
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS item_embeddings (
+                text_hash TEXT PRIMARY KEY,
+                token_count INTEGER NOT NULL,
+                hidden_size INTEGER NOT NULL,
+                embedding BLOB NOT NULL
+            )
+            """
+        )
+        self.connection.commit()
+
+    def _model_fingerprint(self):
+        digest = hashlib.sha256()
+        digest.update(str(self.model.tokenizer.name_or_path).encode("utf-8"))
+        digest.update(str(self.model.max_length).encode("utf-8"))
+
+        # Hash encoder weights, not the unused ranking head.
+        for name, tensor in sorted(self.model.encoder.state_dict().items()):
+            digest.update(name.encode("utf-8"))
+            raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy()
+            digest.update(raw.tobytes())
+
+        return digest.hexdigest()[:24]
+
+    @staticmethod
+    def _text_hash(text):
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    @torch.no_grad()
+    def get_many(self, item_texts, batch_size=32):
+        """Return normalized content-token vectors aligned with item_texts."""
+        hashes = [self._text_hash(text) for text in item_texts]
+        found = {}
+
+        for text_hash in set(hashes):
+            row = self.connection.execute(
+                "SELECT token_count, hidden_size, embedding "
+                "FROM item_embeddings WHERE text_hash = ?",
+                (text_hash,),
+            ).fetchone()
+            if row is not None:
+                token_count, hidden_size, blob = row
+                array = np.frombuffer(blob, dtype=np.float16).reshape(
+                    token_count, hidden_size
+                ).copy()
+                found[text_hash] = torch.from_numpy(array).to(
+                    device=DEVICE, dtype=torch.float32
+                )
+
+        missing_by_hash = {}
+        for text, text_hash in zip(item_texts, hashes):
+            if text_hash not in found:
+                missing_by_hash.setdefault(text_hash, text)
+
+        missing = list(missing_by_hash.items())
+        if missing:
+            print(
+                f"Late Interaction cache: encoding {len(missing)} "
+                f"new item(s); {len(found)} already cached."
+            )
+
+        for start in range(0, len(missing), batch_size):
+            batch = missing[start : start + batch_size]
+            batch_texts = [text for _, text in batch]
+
+            _, token_states, content_mask = self.model._encode(batch_texts)
+            token_states = torch.nn.functional.normalize(
+                token_states, p=2, dim=-1
+            )
+
+            for offset, (text_hash, _) in enumerate(batch):
+                vectors = token_states[offset][content_mask[offset]]
+                vectors_cpu = vectors.detach().to(
+                    device="cpu", dtype=torch.float16
+                ).contiguous()
+
+                array = vectors_cpu.numpy()
+                self.connection.execute(
+                    """
+                    INSERT OR REPLACE INTO item_embeddings
+                    (text_hash, token_count, hidden_size, embedding)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        text_hash,
+                        int(array.shape[0]),
+                        int(array.shape[1]),
+                        sqlite3.Binary(array.tobytes()),
+                    ),
+                )
+                found[text_hash] = vectors.detach()
+
+            self.connection.commit()
+
+        return [found[text_hash] for text_hash in hashes]
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+
 class LTRModel(nn.Module):
     def __init__(self, architecture, model_name=BASE_MODEL_NAME, max_length=256):
         super().__init__()
@@ -32,6 +152,7 @@ class LTRModel(nn.Module):
         self.encoder = AutoModel.from_pretrained(model_name)
         self.hidden = self.encoder.config.hidden_size
         self.head = nn.Linear(self.hidden, 1) if architecture == "crossencoder" else None
+        self._lateinteraction_cache = None
 
     def _encode(self, texts):
         tokens = self.tokenizer(
@@ -84,7 +205,93 @@ class LTRModel(nn.Module):
         return max_similarity.sum(dim=-1) / qmask.sum(dim=-1).clamp(min=1)
 
     @torch.no_grad()
-    def score_candidate_groups(self, query_texts, candidate_texts, batch_size=64, desc=None):
+    def _score_lateinteraction_candidate_groups(
+        self,
+        query_texts,
+        candidate_texts,
+        batch_size=64,
+        desc=None,
+        cache_dir="cache/lateinteraction",
+    ):
+        """Score candidate groups using cached item token vectors and fresh queries."""
+        if self._lateinteraction_cache is None:
+            self._lateinteraction_cache = LateInteractionItemCache(
+                self, cache_dir=cache_dir
+            )
+
+        offsets, flat_queries, flat_items = [], [], []
+        cursor = 0
+        for query_text, items in zip(query_texts, candidate_texts):
+            offsets.append((cursor, cursor + len(items)))
+            cursor += len(items)
+            flat_queries.extend([query_text] * len(items))
+            flat_items.extend(items)
+
+        if not flat_items:
+            return [[] for _ in query_texts]
+
+        # Query representations are intentionally not cached.
+        _, query_states, query_mask = self._encode(flat_queries)
+        query_states = torch.nn.functional.normalize(
+            query_states, p=2, dim=-1
+        )
+
+        item_vectors = self._lateinteraction_cache.get_many(
+            flat_items, batch_size=batch_size
+        )
+
+        all_scores = []
+        iterator = range(0, len(flat_items), batch_size)
+        progress = tqdm(
+            iterator,
+            desc=desc or "Late Interaction scoring",
+            unit="pair batch",
+            disable=desc is None,
+        )
+
+        for start in progress:
+            end = min(start + batch_size, len(flat_items))
+            q = query_states[start:end]
+            q_mask = query_mask[start:end]
+            docs = item_vectors[start:end]
+
+            max_doc_len = max(1, max(vector.shape[0] for vector in docs))
+            batch_docs = torch.zeros(
+                (len(docs), max_doc_len, self.hidden),
+                dtype=q.dtype,
+                device=DEVICE,
+            )
+            doc_mask = torch.zeros(
+                (len(docs), max_doc_len),
+                dtype=torch.bool,
+                device=DEVICE,
+            )
+
+            for i, vectors in enumerate(docs):
+                length = vectors.shape[0]
+                if length:
+                    batch_docs[i, :length] = vectors.to(
+                        device=DEVICE, dtype=q.dtype
+                    )
+                    doc_mask[i, :length] = True
+
+            similarity = torch.einsum("bqh,bth->bqt", q, batch_docs)
+            similarity = similarity.masked_fill(
+                ~doc_mask.unsqueeze(1), -1e4
+            )
+            max_similarity = similarity.max(dim=-1).values
+            max_similarity = max_similarity.masked_fill(~q_mask, 0.0)
+            scores = max_similarity.sum(dim=-1) / q_mask.sum(
+                dim=-1
+            ).clamp(min=1)
+            all_scores.extend(scores.float().cpu().tolist())
+
+        return [
+            all_scores[start:end] for start, end in offsets
+        ]
+
+    @torch.no_grad()
+    def score_candidate_groups(\n        self, query_texts, candidate_texts, batch_size=64, desc=None,\n        use_cache=True, cache_dir="cache/lateinteraction",\n    ):
         """Score many query-candidate groups using globally batched pair inference.
 
         Args:
@@ -97,6 +304,11 @@ class LTRModel(nn.Module):
         if len(query_texts) != len(candidate_texts):
             raise ValueError("query_texts and candidate_texts must have equal lengths")
         self.eval()
+        if self.architecture == "lateinteraction" and use_cache:
+            return self._score_lateinteraction_candidate_groups(
+                query_texts, candidate_texts, batch_size=batch_size,
+                desc=desc, cache_dir=cache_dir,
+            )
         offsets, flat_queries, flat_items = [], [], []
         cursor = 0
         for query_text, items in zip(query_texts, candidate_texts):
