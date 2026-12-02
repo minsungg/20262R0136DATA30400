@@ -337,7 +337,7 @@ class LTRModel(nn.Module):
             for start in tqdm(
                 iterator, desc=label, unit="batch", disable=desc is None
             ):
-                _, cls, _ = self._encode(texts[start : start + batch_size])
+                cls, _, _ = self._encode(texts[start : start + batch_size])
                 vectors = nn.functional.normalize(
                     self.projection(cls), p=2, dim=-1
                 )
