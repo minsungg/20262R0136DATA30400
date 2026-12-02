@@ -317,6 +317,53 @@ class LTRModel(nn.Module):
         ]
 
     @torch.no_grad()
+    def _score_biencoder_candidate_groups(
+        self, query_texts, candidate_texts, batch_size=256, desc=None
+    ):
+        """Encode each unique query/item once, then score candidates by dot product."""
+        self.eval()
+        if len(query_texts) != len(candidate_texts):
+            raise ValueError("query_texts and candidate_texts must have equal lengths")
+
+        # Preserve candidate order while avoiding repeated item encoding across queries.
+        unique_items = list(dict.fromkeys(
+            item for items in candidate_texts for item in items
+        ))
+        item_to_index = {text: index for index, text in enumerate(unique_items)}
+
+        def encode_cls(texts, label):
+            chunks = []
+            iterator = range(0, len(texts), batch_size)
+            for start in tqdm(
+                iterator, desc=label, unit="batch", disable=desc is None
+            ):
+                _, cls, _ = self._encode(texts[start : start + batch_size])
+                vectors = nn.functional.normalize(
+                    self.projection(cls), p=2, dim=-1
+                )
+                chunks.append(vectors)
+            if not chunks:
+                return torch.empty((0, self.hidden), device=DEVICE)
+            return torch.cat(chunks, dim=0)
+
+        query_vectors = encode_cls(query_texts, "Bi-Encoder query encoding")
+        item_vectors = encode_cls(unique_items, "Bi-Encoder item encoding")
+
+        results = []
+        for query_vector, items in zip(query_vectors, candidate_texts):
+            indices = torch.tensor(
+                [item_to_index[item] for item in items],
+                dtype=torch.long,
+                device=DEVICE,
+            )
+            if indices.numel() == 0:
+                results.append([])
+                continue
+            scores = item_vectors.index_select(0, indices) @ query_vector
+            results.append(scores.float().cpu().tolist())
+        return results
+
+    @torch.no_grad()
     def score_candidate_groups(
         self, query_texts, candidate_texts, batch_size=64, desc=None,
         use_cache=True, cache_dir="cache/lateinteraction",
@@ -333,6 +380,10 @@ class LTRModel(nn.Module):
         if len(query_texts) != len(candidate_texts):
             raise ValueError("query_texts and candidate_texts must have equal lengths")
         self.eval()
+        if self.architecture == "biencoder":
+            return self._score_biencoder_candidate_groups(
+                query_texts, candidate_texts, batch_size=256, desc=desc
+            )
         if self.architecture == "lateinteraction" and use_cache:
             return self._score_lateinteraction_candidate_groups(
                 query_texts, candidate_texts, batch_size=batch_size,
