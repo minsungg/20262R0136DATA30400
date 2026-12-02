@@ -129,7 +129,10 @@ class LateInteractionItemCache:
                         sqlite3.Binary(array.tobytes()),
                     ),
                 )
-                found[text_hash] = vectors_cpu.to(\n                    device=DEVICE, dtype=torch.float32\n                )\n
+                found[text_hash] = vectors_cpu.to(
+                    device=DEVICE, dtype=torch.float32
+                )
+
             self.connection.commit()
 
         return [found[text_hash] for text_hash in hashes]
@@ -297,7 +300,10 @@ class LTRModel(nn.Module):
         ]
 
     @torch.no_grad()
-    def score_candidate_groups(\n        self, query_texts, candidate_texts, batch_size=64, desc=None,\n        use_cache=True, cache_dir="cache/lateinteraction",\n    ):
+    def score_candidate_groups(
+        self, query_texts, candidate_texts, batch_size=64, desc=None,
+        use_cache=True, cache_dir="cache/lateinteraction",
+    ):
         """Score many query-candidate groups using globally batched pair inference.
 
         Args:
