@@ -141,11 +141,11 @@ class LateInteractionItemCache:
 
 
 class BiEncoderEmbeddingCache:
-    """Persistent cache for normalized, projected BiEncoder embeddings.
+    """Persistent cache for frozen Transformer CLS embeddings.
 
-    The fingerprint includes both the frozen encoder and trained projection
-    head, so embeddings are reused only for the exact same trained model.
-    Query and item vectors are stored separately as float16 SQLite blobs.
+    The cache deliberately excludes the trainable projection head, allowing
+    embeddings to survive new LTR head training runs. Query and item CLS
+    vectors are stored separately as float16 SQLite blobs.
     """
 
     def __init__(self, model, cache_dir="cache/biencoder"):
@@ -172,16 +172,12 @@ class BiEncoderEmbeddingCache:
         digest = hashlib.sha256()
         digest.update(str(self.model.tokenizer.name_or_path).encode("utf-8"))
         digest.update(str(self.model.max_length).encode("utf-8"))
-        digest.update(str(self.model.projection_dim).encode("utf-8"))
-        digest.update(b"biencoder_projected_normalized_fp16_v1")
-        for prefix, module in (
-            ("encoder", self.model.encoder),
-            ("projection", self.model.projection),
-        ):
-            for name, tensor in sorted(module.state_dict().items()):
-                digest.update(f"{prefix}.{name}".encode("utf-8"))
-                raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy()
-                digest.update(raw.tobytes())
+        digest.update(str(self.model.hidden).encode("utf-8"))
+        digest.update(b"biencoder_frozen_encoder_cls_fp16_v1")
+        for name, tensor in sorted(self.model.encoder.state_dict().items()):
+            digest.update(name.encode("utf-8"))
+            raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy()
+            digest.update(raw.tobytes())
         return digest.hexdigest()[:24]
 
     @staticmethod
@@ -232,10 +228,7 @@ class BiEncoderEmbeddingCache:
             batch = missing[start : start + batch_size]
             batch_texts = [text for _, text in batch]
             cls, _, _ = self.model._encode(batch_texts)
-            vectors = nn.functional.normalize(
-                self.model.projection(cls), p=2, dim=-1
-            )
-            vectors_cpu = vectors.detach().to(
+            vectors_cpu = cls.detach().to(
                 device="cpu", dtype=torch.float16
             ).contiguous()
 
@@ -260,7 +253,7 @@ class BiEncoderEmbeddingCache:
             self.connection.commit()
 
         if not hashes:
-            return torch.empty((0, self.model.projection_dim), device=DEVICE)
+            return torch.empty((0, self.model.hidden), device=DEVICE)
         return torch.stack([found[text_hash] for text_hash in hashes], dim=0)
 
     def close(self):
@@ -503,13 +496,20 @@ class LTRModel(nn.Module):
                 self._biencoder_cache = BiEncoderEmbeddingCache(
                     self, cache_dir=cache_dir
                 )
-            query_vectors = self._biencoder_cache.get_many(
+            query_cls = self._biencoder_cache.get_many(
                 query_texts, role="query", batch_size=batch_size,
                 desc="BiEncoder query cache",
             )
-            item_vectors = self._biencoder_cache.get_many(
+            item_cls = self._biencoder_cache.get_many(
                 unique_items, role="item", batch_size=batch_size,
                 desc="BiEncoder item cache",
+            )
+            # Apply the current trainable head after loading stable encoder CLS vectors.
+            query_vectors = nn.functional.normalize(
+                self.projection(query_cls), p=2, dim=-1
+            )
+            item_vectors = nn.functional.normalize(
+                self.projection(item_cls), p=2, dim=-1
             )
         else:
             def encode_cls(texts, label):
