@@ -141,7 +141,16 @@ class LateInteractionItemCache:
 
 
 class LTRModel(nn.Module):
-    def __init__(self, architecture, model_name=BASE_MODEL_NAME, max_length=256):
+    def __init__(
+        self,
+        architecture,
+        model_name=BASE_MODEL_NAME,
+        max_length=256,
+        projection_dim=128,
+        head_hidden_dim=128,
+        head_dropout=0.1,
+        head_activation="gelu",
+    ):
         super().__init__()
         if architecture not in ARCHITECTURES:
             raise ValueError(f"Unsupported architecture: {architecture}")
@@ -150,16 +159,44 @@ class LTRModel(nn.Module):
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.encoder = AutoModel.from_pretrained(model_name)
         self.hidden = self.encoder.config.hidden_size
+        self.projection_dim = int(projection_dim)
+        self.head_hidden_dim = int(head_hidden_dim)
+        self.head_dropout = float(head_dropout)
+        self.head_activation = str(head_activation).lower()
+        if self.projection_dim <= 0 or self.head_hidden_dim <= 0:
+            raise ValueError("projection_dim and head_hidden_dim must be positive")
+        if not 0.0 <= self.head_dropout < 1.0:
+            raise ValueError("head_dropout must be in [0, 1)")
+        activations = {
+            "gelu": nn.GELU,
+            "relu": nn.ReLU,
+            "silu": nn.SiLU,
+        }
+        if self.head_activation not in activations:
+            raise ValueError(
+                f"Unsupported head_activation: {head_activation!r}; "
+                f"choose from {', '.join(activations)}"
+            )
+        activation = activations[self.head_activation]
 
-        # Freeze the pretrained Transformer for every architecture.
-        # Each architecture learns only a lightweight ranking/projection head.
+        # Freeze the pretrained Transformer; train only the architecture-specific MLP.
         self.encoder.requires_grad_(False)
-        self.projection = (
-            nn.Linear(self.hidden, self.hidden, bias=False)
-            if architecture in ("biencoder", "lateinteraction")
-            else None
-        )
-        self.head = nn.Linear(self.hidden, 1) if architecture == "crossencoder" else None
+        if architecture in ("biencoder", "lateinteraction"):
+            self.projection = nn.Sequential(
+                nn.Linear(self.hidden, self.head_hidden_dim),
+                activation(),
+                nn.Dropout(self.head_dropout),
+                nn.Linear(self.head_hidden_dim, self.projection_dim),
+            )
+            self.head = None
+        else:
+            self.projection = None
+            self.head = nn.Sequential(
+                nn.Linear(self.hidden, self.head_hidden_dim),
+                activation(),
+                nn.Dropout(self.head_dropout),
+                nn.Linear(self.head_hidden_dim, 1),
+            )
         self._lateinteraction_cache = None
 
     def _encode(self, texts):
@@ -277,7 +314,7 @@ class LTRModel(nn.Module):
 
             max_doc_len = max(1, max(vector.shape[0] for vector in item_vectors))
             batch_docs = torch.zeros(
-                (len(item_vectors), max_doc_len, self.hidden),
+                (len(item_vectors), max_doc_len, self.projection_dim),
                 dtype=query_states.dtype,
                 device=DEVICE,
             )
@@ -343,7 +380,7 @@ class LTRModel(nn.Module):
                 )
                 chunks.append(vectors)
             if not chunks:
-                return torch.empty((0, self.hidden), device=DEVICE)
+                return torch.empty((0, self.projection_dim), device=DEVICE)
             return torch.cat(chunks, dim=0)
 
         query_vectors = encode_cls(query_texts, "Bi-Encoder query encoding")
@@ -484,6 +521,10 @@ def train_ltr(
     max_length=256,
     seed=42,
     hard_negative_candidates=None,
+    projection_dim=128,
+    head_hidden_dim=128,
+    head_dropout=0.1,
+    head_activation="gelu",
 ):
     if objective not in OBJECTIVES:
         raise ValueError(f"Unsupported objective: {objective}")
@@ -491,7 +532,15 @@ def train_ltr(
     if not examples:
         raise ValueError("No valid training examples were created")
 
-    model = LTRModel(architecture, model_name, max_length).to(DEVICE)
+    model = LTRModel(
+        architecture=architecture,
+        model_name=model_name,
+        max_length=max_length,
+        projection_dim=projection_dim,
+        head_hidden_dim=head_hidden_dim,
+        head_dropout=head_dropout,
+        head_activation=head_activation,
+    ).to(DEVICE)
     # Every architecture freezes the pretrained Transformer.
     # Bi-Encoder / Late Interaction train projection heads; Cross-Encoder
     # trains its scalar scoring head.
