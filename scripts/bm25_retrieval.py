@@ -1,4 +1,5 @@
-"""BM25 lexical retrieval baseline and experiment-tracking integration."""
+"""BM25 lexical retrieval baselines and variant experiments."""
+
 from time import perf_counter
 
 import bm25s
@@ -8,13 +9,33 @@ from .evaluation import evaluate_recall
 from .experiment.runner import ExperimentRun
 
 
+# Supported BM25 scoring variants in bm25s.
+BM25_METHODS = ("lucene", "robertson", "atire", "bm25l", "bm25+")
+
+
 class BM25Retriever:
-    def __init__(self, catalog, catalog_ids, k1=1.5, b=0.75):
+    def __init__(
+        self,
+        catalog,
+        catalog_ids,
+        k1=1.5,
+        b=0.75,
+        method="lucene",
+    ):
+        if method not in BM25_METHODS:
+            raise ValueError(
+                f"Unsupported BM25 method: {method!r}. "
+                f"Choose from: {', '.join(BM25_METHODS)}"
+            )
+
         self.ids = list(catalog_ids)
         tokens = bm25s.tokenize(
             [get_item_text(item) for item in catalog], stopwords="en"
         )
-        self.index = bm25s.BM25(k1=k1, b=b)
+        self.method = method
+        self.k1 = k1
+        self.b = b
+        self.index = bm25s.BM25(method=method, k1=k1, b=b)
         self.index.index(tokens)
 
     def retrieve_with_scores(self, queries, top_k=10):
@@ -46,11 +67,12 @@ def run_bm25_experiment(
     top_k=10,
     k1=1.5,
     b=0.75,
+    method="lucene",
     experiment_root="experiments",
     experiment_id="BM25",
     name="BM25_baseline",
 ):
-    """Build BM25, retrieve validation queries, and record the complete run.
+    """Build one BM25 variant, evaluate validation queries, and track the run.
 
     Predictions and metrics are validation-only. Test queries should be reserved
     for the final submission workflow, not used for experiment selection.
@@ -61,6 +83,7 @@ def run_bm25_experiment(
         "architecture": "sparse_retrieval",
         "training_method": "none",
         "retriever": "BM25",
+        "method": method,
         "k1": k1,
         "b": b,
         "top_k": top_k,
@@ -70,9 +93,13 @@ def run_bm25_experiment(
     }
 
     with ExperimentRun(config, experiment_root=experiment_root) as run:
-        run.logger.info("Building BM25 index")
+        run.logger.info(
+            "Building BM25 index (method=%s, k1=%s, b=%s)", method, k1, b
+        )
         index_start = perf_counter()
-        retriever = BM25Retriever(catalog, catalog_ids, k1=k1, b=b)
+        retriever = BM25Retriever(
+            catalog, catalog_ids, k1=k1, b=b, method=method
+        )
         index_build_time = perf_counter() - index_start
         run.logger.info("BM25 index built in %.3f sec", index_build_time)
 
@@ -98,3 +125,65 @@ def run_bm25_experiment(
         run.logger.info("BM25 experiment complete: %s", metrics)
 
     return predictions, metrics, retriever
+
+
+def run_bm25_grid_experiment(
+    catalog,
+    catalog_ids,
+    validation_queries,
+    qrels,
+    top_k=50,
+    methods=BM25_METHODS,
+    parameter_settings=None,
+    experiment_root="experiments",
+    experiment_id="BM25_VARIANTS",
+):
+    """Run comparable validation experiments across BM25 variants/settings.
+
+    By default, all supported methods are compared with k1=1.5 and b=0.75.
+    To additionally tune k1/b, pass a list such as:
+        parameter_settings=[
+            {"k1": 1.2, "b": 0.5},
+            {"k1": 1.5, "b": 0.75},
+            {"k1": 2.0, "b": 0.9},
+        ]
+
+    Each method/setting combination gets its own ExperimentRun directory.
+    """
+    if parameter_settings is None:
+        parameter_settings = [{"k1": 1.5, "b": 0.75}]
+
+    results = {}
+    for method in methods:
+        if method not in BM25_METHODS:
+            raise ValueError(
+                f"Unsupported BM25 method: {method!r}. "
+                f"Choose from: {', '.join(BM25_METHODS)}"
+            )
+
+        for settings in parameter_settings:
+            k1 = settings.get("k1", 1.5)
+            b = settings.get("b", 0.75)
+            run_name = f"BM25_{method}_k1-{k1}_b-{b}"
+            key = (method, k1, b)
+
+            predictions, metrics, retriever = run_bm25_experiment(
+                catalog=catalog,
+                catalog_ids=catalog_ids,
+                validation_queries=validation_queries,
+                qrels=qrels,
+                top_k=top_k,
+                k1=k1,
+                b=b,
+                method=method,
+                experiment_root=experiment_root,
+                experiment_id=experiment_id,
+                name=run_name,
+            )
+            results[key] = {
+                "predictions": predictions,
+                "metrics": metrics,
+                "retriever": retriever,
+            }
+
+    return results
