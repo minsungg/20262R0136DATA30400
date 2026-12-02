@@ -380,101 +380,137 @@ class LTRModel(nn.Module):
 
     @torch.no_grad()
     def _score_lateinteraction_candidate_groups(
-        self,
-        query_texts,
-        candidate_texts,
-        batch_size=64,
-        desc=None,
+        self, query_texts, candidate_texts, batch_size=64, desc=None,
         cache_dir="cache/lateinteraction",
     ):
-        """Score groups in bounded batches using cached item token vectors."""
+        """Score candidate groups while encoding each query only once.
+
+        Query token states are computed once per query batch. Item token states
+        are loaded from the persistent cache, and MaxSim is evaluated in
+        bounded pair batches to limit device memory use.
+        """
+        self.eval()
         if self._lateinteraction_cache is None:
             self._lateinteraction_cache = LateInteractionItemCache(
                 self, cache_dir=cache_dir
             )
 
-        offsets, flat_queries, flat_items = [], [], []
-        cursor = 0
-        for query_text, items in zip(query_texts, candidate_texts):
-            offsets.append((cursor, cursor + len(items)))
-            cursor += len(items)
-            flat_queries.extend([query_text] * len(items))
-            flat_items.extend(items)
+        if len(query_texts) != len(candidate_texts):
+            raise ValueError("query_texts and candidate_texts must have equal lengths")
 
-        if not flat_items:
-            return [[] for _ in query_texts]
+        results = [[] for _ in query_texts]
+        query_batch_size = max(1, int(batch_size))
+        pair_batch_size = max(1, int(batch_size))
 
-        all_scores = []
-        iterator = range(0, len(flat_items), batch_size)
-        progress = tqdm(
-            iterator,
+        for group_start in tqdm(
+            range(0, len(query_texts), query_batch_size),
             desc=desc or "Late Interaction scoring",
-            unit="pair batch",
+            unit="query batch",
             disable=desc is None,
-        )
+        ):
+            group_end = min(group_start + query_batch_size, len(query_texts))
+            batch_queries = query_texts[group_start:group_end]
+            batch_candidates = candidate_texts[group_start:group_end]
 
-        # Keep only one pair batch of query and item token vectors on the device.
-        for start in progress:
-            end = min(start + batch_size, len(flat_items))
-            query_batch = flat_queries[start:end]
-            item_batch = flat_items[start:end]
-
-            # Frozen encoder outputs are stable; apply the current trainable
-            # projection head after loading raw cached token representations.
-            _, query_states, query_mask = self._encode(query_batch)
-            query_states = torch.nn.functional.normalize(
+            # Encode each distinct query once, even if duplicate query strings
+            # occur in the same batch.
+            unique_queries = list(dict.fromkeys(batch_queries))
+            query_to_index = {
+                text: index for index, text in enumerate(unique_queries)
+            }
+            _, query_states, query_mask = self._encode(unique_queries)
+            query_vectors = nn.functional.normalize(
                 self.projection(query_states), p=2, dim=-1
             )
 
-            # Cache stores raw encoder token states, not projected vectors.
+            flat_items = []
+            pair_query_indices = []
+            group_offsets = []
+            cursor = 0
+            for query_text, items in zip(batch_queries, batch_candidates):
+                start_offset = cursor
+                flat_items.extend(items)
+                pair_query_indices.extend(
+                    [query_to_index[query_text]] * len(items)
+                )
+                cursor += len(items)
+                group_offsets.append((start_offset, cursor))
+
+            if not flat_items:
+                continue
+
+            # get_many deduplicates item texts internally and encodes only
+            # cache misses. It returns raw, unprojected Transformer token states.
             item_vectors = self._lateinteraction_cache.get_many(
-                item_batch, batch_size=batch_size
-            )
-            item_vectors = [
-                torch.nn.functional.normalize(self.projection(vectors), p=2, dim=-1)
-                for vectors in item_vectors
-            ]
-
-            max_doc_len = max(1, max(vector.shape[0] for vector in item_vectors))
-            batch_docs = torch.zeros(
-                (len(item_vectors), max_doc_len, self.projection_dim),
-                dtype=query_states.dtype,
-                device=DEVICE,
-            )
-            doc_mask = torch.zeros(
-                (len(item_vectors), max_doc_len),
-                dtype=torch.bool,
-                device=DEVICE,
+                flat_items, batch_size=pair_batch_size
             )
 
-            for i, vectors in enumerate(item_vectors):
-                length = vectors.shape[0]
-                if length:
-                    batch_docs[i, :length] = vectors.to(
-                        device=DEVICE, dtype=query_states.dtype
+            pair_scores = []
+            for pair_start in range(0, len(flat_items), pair_batch_size):
+                pair_end = min(pair_start + pair_batch_size, len(flat_items))
+                local_query_indices = torch.tensor(
+                    pair_query_indices[pair_start:pair_end],
+                    dtype=torch.long,
+                    device=DEVICE,
+                )
+                batch_query_vectors = query_vectors.index_select(
+                    0, local_query_indices
+                )
+                batch_query_mask = query_mask.index_select(
+                    0, local_query_indices
+                )
+
+                batch_item_vectors = [
+                    nn.functional.normalize(
+                        self.projection(vectors), p=2, dim=-1
                     )
-                    doc_mask[i, :length] = True
+                    for vectors in item_vectors[pair_start:pair_end]
+                ]
+                max_doc_len = max(
+                    1, max(vectors.shape[0] for vectors in batch_item_vectors)
+                )
+                batch_docs = torch.zeros(
+                    (
+                        len(batch_item_vectors),
+                        max_doc_len,
+                        self.projection_dim,
+                    ),
+                    dtype=batch_query_vectors.dtype,
+                    device=DEVICE,
+                )
+                doc_mask = torch.zeros(
+                    (len(batch_item_vectors), max_doc_len),
+                    dtype=torch.bool,
+                    device=DEVICE,
+                )
 
-            similarity = torch.einsum(
-                "bqh,bth->bqt", query_states, batch_docs
-            )
-            similarity = similarity.masked_fill(
-                ~doc_mask.unsqueeze(1), -1e4
-            )
-            max_similarity = similarity.max(dim=-1).values
-            max_similarity = max_similarity.masked_fill(
-                ~query_mask, 0.0
-            )
-            scores = max_similarity.sum(dim=-1) / query_mask.sum(
-                dim=-1
-            ).clamp(min=1)
+                for index, vectors in enumerate(batch_item_vectors):
+                    length = vectors.shape[0]
+                    if length:
+                        batch_docs[index, :length] = vectors
+                        doc_mask[index, :length] = True
 
-            all_scores.extend(scores.float().cpu().tolist())
+                similarity = torch.einsum(
+                    "bqh,bth->bqt", batch_query_vectors, batch_docs
+                )
+                similarity = similarity.masked_fill(
+                    ~doc_mask.unsqueeze(1), -1e4
+                )
+                max_similarity = similarity.max(dim=-1).values
+                max_similarity = max_similarity.masked_fill(
+                    ~batch_query_mask, 0.0
+                )
+                scores = max_similarity.sum(dim=-1) / batch_query_mask.sum(
+                    dim=-1
+                ).clamp(min=1)
+                pair_scores.extend(scores.float().cpu().tolist())
 
-        return [
-            all_scores[group_start:group_end]
-            for group_start, group_end in offsets
-        ]
+            for local_index, (start_offset, end_offset) in enumerate(group_offsets):
+                results[group_start + local_index] = pair_scores[
+                    start_offset:end_offset
+                ]
+
+        return results
 
     @torch.no_grad()
     def _score_biencoder_candidate_groups(
@@ -618,17 +654,21 @@ def _sample_examples(train_queries, catalog, negatives=4, seed=42, hard_negative
         positive_id = query["item_id"]
         if positive_id not in lookup:
             continue
-        hard_pool = [item_id for item_id in (hard_negative_candidates or {}).get(query["query_id"], []) if item_id != positive_id and item_id in lookup]
-        if hard_pool:
-            negative_ids = rng.sample(hard_pool, min(negatives, len(hard_pool)))
-        else:
-            negative_ids = []
-            seen = {positive_id}
-            while len(negative_ids) < min(negatives, len(item_ids) - 1):
-                item_id = rng.choice(item_ids)
-                if item_id not in seen:
-                    seen.add(item_id)
-                    negative_ids.append(item_id)
+        hard_pool = list(dict.fromkeys(
+            item_id
+            for item_id in (hard_negative_candidates or {}).get(query["query_id"], [])
+            if item_id != positive_id and item_id in lookup
+        ))
+        target_negatives = min(negatives, len(item_ids) - 1)
+        negative_ids = rng.sample(
+            hard_pool, min(target_negatives, len(hard_pool))
+        )
+        seen = {positive_id, *negative_ids}
+        while len(negative_ids) < target_negatives:
+            item_id = rng.choice(item_ids)
+            if item_id not in seen:
+                seen.add(item_id)
+                negative_ids.append(item_id)
         examples.append(
             (
                 get_query_text(query),
