@@ -19,8 +19,7 @@ from .text_utils import get_item_text, get_query_text
 
 DEFAULT_BIENCODER_MODELS = {
     "msmarco_distilbert_v4": "sentence-transformers/msmarco-distilbert-base-v4",
-    "multi_qa_minilm_l6": "sentence-transformers/multi-qa-MiniLM-L6-cos-v1",
-    "all_minilm_l6": "sentence-transformers/all-MiniLM-L6-v2",
+    "msmarco_minilm_l6_cos_v5": "sentence-transformers/msmarco-MiniLM-L6-cos-v5",
 }
 
 
