@@ -419,7 +419,7 @@ class LTRModel(nn.Module):
         self.eval()
         if self.architecture == "biencoder":
             return self._score_biencoder_candidate_groups(
-                query_texts, candidate_texts, batch_size=256, desc=desc
+                query_texts, candidate_texts, batch_size=batch_size, desc=desc
             )
         if self.architecture == "lateinteraction" and use_cache:
             return self._score_lateinteraction_candidate_groups(
