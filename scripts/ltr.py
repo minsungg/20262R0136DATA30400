@@ -1,7 +1,7 @@
-"""Learning-to-rank models for candidate reranking.
+"""Learning-to-rank models with optional persistent Late Interaction item caching.
 
-Token-level representations are computed on demand. No token embeddings are
-precomputed or persisted.
+Training computes token representations on demand. After training, candidate
+item token vectors can be cached using a fingerprint of the trained encoder.
 """
 import random
 import time
@@ -213,7 +213,7 @@ class LTRModel(nn.Module):
         desc=None,
         cache_dir="cache/lateinteraction",
     ):
-        """Score candidate groups using cached item token vectors and fresh queries."""
+        """Score groups in bounded batches using cached item token vectors."""
         if self._lateinteraction_cache is None:
             self._lateinteraction_cache = LateInteractionItemCache(
                 self, cache_dir=cache_dir
@@ -230,16 +230,6 @@ class LTRModel(nn.Module):
         if not flat_items:
             return [[] for _ in query_texts]
 
-        # Query representations are intentionally not cached.
-        _, query_states, query_mask = self._encode(flat_queries)
-        query_states = torch.nn.functional.normalize(
-            query_states, p=2, dim=-1
-        )
-
-        item_vectors = self._lateinteraction_cache.get_many(
-            flat_items, batch_size=batch_size
-        )
-
         all_scores = []
         iterator = range(0, len(flat_items), batch_size)
         progress = tqdm(
@@ -249,45 +239,62 @@ class LTRModel(nn.Module):
             disable=desc is None,
         )
 
+        # Keep only one pair batch of query and item token vectors on the device.
         for start in progress:
             end = min(start + batch_size, len(flat_items))
-            q = query_states[start:end]
-            q_mask = query_mask[start:end]
-            docs = item_vectors[start:end]
+            query_batch = flat_queries[start:end]
+            item_batch = flat_items[start:end]
 
-            max_doc_len = max(1, max(vector.shape[0] for vector in docs))
+            # Query representations are always freshly encoded.
+            _, query_states, query_mask = self._encode(query_batch)
+            query_states = torch.nn.functional.normalize(
+                query_states, p=2, dim=-1
+            )
+
+            # Item representations are loaded from SQLite or encoded on cache miss.
+            item_vectors = self._lateinteraction_cache.get_many(
+                item_batch, batch_size=batch_size
+            )
+
+            max_doc_len = max(1, max(vector.shape[0] for vector in item_vectors))
             batch_docs = torch.zeros(
-                (len(docs), max_doc_len, self.hidden),
-                dtype=q.dtype,
+                (len(item_vectors), max_doc_len, self.hidden),
+                dtype=query_states.dtype,
                 device=DEVICE,
             )
             doc_mask = torch.zeros(
-                (len(docs), max_doc_len),
+                (len(item_vectors), max_doc_len),
                 dtype=torch.bool,
                 device=DEVICE,
             )
 
-            for i, vectors in enumerate(docs):
+            for i, vectors in enumerate(item_vectors):
                 length = vectors.shape[0]
                 if length:
                     batch_docs[i, :length] = vectors.to(
-                        device=DEVICE, dtype=q.dtype
+                        device=DEVICE, dtype=query_states.dtype
                     )
                     doc_mask[i, :length] = True
 
-            similarity = torch.einsum("bqh,bth->bqt", q, batch_docs)
+            similarity = torch.einsum(
+                "bqh,bth->bqt", query_states, batch_docs
+            )
             similarity = similarity.masked_fill(
                 ~doc_mask.unsqueeze(1), -1e4
             )
             max_similarity = similarity.max(dim=-1).values
-            max_similarity = max_similarity.masked_fill(~q_mask, 0.0)
-            scores = max_similarity.sum(dim=-1) / q_mask.sum(
+            max_similarity = max_similarity.masked_fill(
+                ~query_mask, 0.0
+            )
+            scores = max_similarity.sum(dim=-1) / query_mask.sum(
                 dim=-1
             ).clamp(min=1)
+
             all_scores.extend(scores.float().cpu().tolist())
 
         return [
-            all_scores[start:end] for start, end in offsets
+            all_scores[group_start:group_end]
+            for group_start, group_end in offsets
         ]
 
     @torch.no_grad()
