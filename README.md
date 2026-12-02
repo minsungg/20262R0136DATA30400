@@ -14,9 +14,13 @@
 - `logger.py`: console 및 run별 `log.txt` logging, JSON/CSV artifact 기록 helper
 - `registry.py`: `registry.csv`와 `registry.jsonl` 누적 기록
 
-Run directory는 `experiments/runs/<run_id>/`에 생성되며, config, metrics, summary, log, predictions를 저장할 수 있습니다. Checkpoints와 embeddings는 이 tracking system에서 저장하지 않는 것을 원칙으로 합니다.
+Run directory는 `experiments/runs/<run_id>/`에 생성되며, config, metrics, summary, log, predictions를 저장할 수 있습니다. 모델 checkpoint는 저장하지 않습니다. 단, Bi-Encoder 상품 임베딩과 학습 완료된 Late Interaction 모델의 상품 token 임베딩은 재사용을 위해 로컬 `cache/`에 저장할 수 있습니다.
 
-현재 experiment tracking helper는 기반 구현 단계이며, 기존 retrieval/training 코드와 통합한 실행 및 end-to-end 검증은 아직 진행되지 않았습니다.
+- `cache/biencoder/`: 정규화된 상품 임베딩을 FP16으로 저장합니다.
+- `cache/lateinteraction/`: 학습 완료된 encoder 가중치 fingerprint별로 상품 token 임베딩을 SQLite에 FP16으로 저장합니다. Query token 임베딩은 매번 새로 계산하며, 학습 중에는 캐시를 사용하지 않습니다.
+- `cache/`는 `.gitignore`에 포함되어 GitHub에 업로드되지 않습니다.
+
+캐시 생성 및 재사용은 실제 실행 환경에서 확인해야 합니다.
 
 ## Git ignore
 Generated predictions, logs, local model/embedding artifacts, and submission files are excluded according to `.gitignore`. Lightweight configs, metrics, summaries, and registries can be reviewed and committed as appropriate.
