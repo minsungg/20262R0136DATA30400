@@ -129,8 +129,7 @@ class LateInteractionItemCache:
                         sqlite3.Binary(array.tobytes()),
                     ),
                 )
-                found[text_hash] = vectors.detach()
-
+                found[text_hash] = vectors_cpu.to(\n                    device=DEVICE, dtype=torch.float32\n                )\n
             self.connection.commit()
 
         return [found[text_hash] for text_hash in hashes]
