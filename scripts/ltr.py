@@ -1,7 +1,7 @@
-"""Learning-to-rank models with optional persistent Late Interaction item caching.
+"""Learning-to-rank models with frozen pretrained encoders and trainable heads.
 
-Training computes token representations on demand. After training, candidate
-item token vectors can be cached using a fingerprint of the trained encoder.
+Encoder outputs are stable and can be cached; architecture-specific heads are
+trained for ranking. Late Interaction caches raw item token representations.
 """
 import random
 import time
@@ -54,6 +54,7 @@ class LateInteractionItemCache:
         digest = hashlib.sha256()
         digest.update(str(self.model.tokenizer.name_or_path).encode("utf-8"))
         digest.update(str(self.model.max_length).encode("utf-8"))
+        digest.update(b"raw_encoder_token_states_v2")
 
         # Hash encoder weights, not the unused ranking head.
         for name, tensor in sorted(self.model.encoder.state_dict().items()):
@@ -105,10 +106,6 @@ class LateInteractionItemCache:
             batch_texts = [text for _, text in batch]
 
             _, token_states, content_mask = self.model._encode(batch_texts)
-            token_states = torch.nn.functional.normalize(
-                token_states, p=2, dim=-1
-            )
-
             for offset, (text_hash, _) in enumerate(batch):
                 vectors = token_states[offset][content_mask[offset]]
                 vectors_cpu = vectors.detach().to(
@@ -154,14 +151,14 @@ class LTRModel(nn.Module):
         self.encoder = AutoModel.from_pretrained(model_name)
         self.hidden = self.encoder.config.hidden_size
 
-        # Bi-Encoder uses a frozen pretrained encoder and a trainable shared
-        # projection head. This keeps raw CLS representations stable and cacheable.
-        if architecture == "biencoder":
-            self.encoder.requires_grad_(False)
-            self.projection = nn.Linear(self.hidden, self.hidden, bias=False)
-        else:
-            self.projection = None
-
+        # Freeze the pretrained Transformer for every architecture.
+        # Each architecture learns only a lightweight ranking/projection head.
+        self.encoder.requires_grad_(False)
+        self.projection = (
+            nn.Linear(self.hidden, self.hidden, bias=False)
+            if architecture in ("biencoder", "lateinteraction")
+            else None
+        )
         self.head = nn.Linear(self.hidden, 1) if architecture == "crossencoder" else None
         self._lateinteraction_cache = None
 
@@ -176,11 +173,8 @@ class LTRModel(nn.Module):
         )
         special_mask = tokens.pop("special_tokens_mask").to(DEVICE)
         tokens = {key: value.to(DEVICE) for key, value in tokens.items()}
-        if self.architecture == "biencoder":
-            # No encoder gradients: only the projection head is trainable.
-            with torch.no_grad():
-                output = self.encoder(**tokens)
-        else:
+        # All architectures use fixed encoder representations.
+        with torch.no_grad():
             output = self.encoder(**tokens)
         content_mask = tokens["attention_mask"].bool() & ~special_mask.bool()
         return output.last_hidden_state[:, 0, :], output.last_hidden_state, content_mask
@@ -199,7 +193,8 @@ class LTRModel(nn.Module):
                 return_tensors="pt",
             )
             tokens = {key: value.to(DEVICE) for key, value in tokens.items()}
-            cls = self.encoder(**tokens).last_hidden_state[:, 0, :]
+            with torch.no_grad():
+                cls = self.encoder(**tokens).last_hidden_state[:, 0, :]
             return self.head(cls).squeeze(-1)
 
         qcls, qtokens, qmask = self._encode(query_texts)
@@ -213,9 +208,10 @@ class LTRModel(nn.Module):
                 * nn.functional.normalize(ivec, dim=-1)
             ).sum(-1)
 
-        # ColBERT-style MaxSim. Special tokens and padding are excluded.
-        qvectors = nn.functional.normalize(qtokens, dim=-1)
-        ivectors = nn.functional.normalize(itokens, dim=-1)
+        # ColBERT-style MaxSim with a trainable shared token projection.
+        # Special tokens and padding are excluded.
+        qvectors = nn.functional.normalize(self.projection(qtokens), dim=-1)
+        ivectors = nn.functional.normalize(self.projection(itokens), dim=-1)
         similarity = torch.einsum("bqh,bth->bqt", qvectors, ivectors)
         similarity = similarity.masked_fill(~imask.unsqueeze(1), -1e4)
         max_similarity = similarity.max(dim=-1).values
@@ -263,16 +259,21 @@ class LTRModel(nn.Module):
             query_batch = flat_queries[start:end]
             item_batch = flat_items[start:end]
 
-            # Query representations are always freshly encoded.
+            # Frozen encoder outputs are stable; apply the current trainable
+            # projection head after loading raw cached token representations.
             _, query_states, query_mask = self._encode(query_batch)
             query_states = torch.nn.functional.normalize(
-                query_states, p=2, dim=-1
+                self.projection(query_states), p=2, dim=-1
             )
 
-            # Item representations are loaded from SQLite or encoded on cache miss.
+            # Cache stores raw encoder token states, not projected vectors.
             item_vectors = self._lateinteraction_cache.get_many(
                 item_batch, batch_size=batch_size
             )
+            item_vectors = [
+                torch.nn.functional.normalize(self.projection(vectors), p=2, dim=-1)
+                for vectors in item_vectors
+            ]
 
             max_doc_len = max(1, max(vector.shape[0] for vector in item_vectors))
             batch_docs = torch.zeros(
@@ -440,10 +441,10 @@ def train_ltr(
         raise ValueError("No valid training examples were created")
 
     model = LTRModel(architecture, model_name, max_length).to(DEVICE)
-    # Bi-Encoder: frozen Transformer + trainable projection head.
-    # Cross-Encoder / Late Interaction: train their encoder parameters as before.
-    if architecture != "biencoder":
-        model.requires_grad_(True)
+    # Every architecture freezes the pretrained Transformer.
+    # Bi-Encoder / Late Interaction train projection heads; Cross-Encoder
+    # trains its scalar scoring head.
+    model.encoder.requires_grad_(False)
     trainable_parameters = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_parameters, lr=learning_rate)
     started = time.perf_counter()
@@ -451,9 +452,9 @@ def train_ltr(
     for epoch in range(epochs):
         random.Random(seed + epoch).shuffle(examples)
         model.train()
-        if architecture == "biencoder":
-            # Keep dropout disabled in the frozen encoder while training the head.
-            model.encoder.eval()
+        # model.train() recursively toggles submodules; restore eval on the
+        # frozen encoder so its dropout remains disabled for all architectures.
+        model.encoder.eval()
         batches = range(0, len(examples), batch_size)
         progress = tqdm(
             batches,
