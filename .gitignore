@@ -3,10 +3,10 @@ __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 
-
 # Model and embedding artifacts
 outputs/
 models/
+cache/
 *.pt
 *.pth
 *.ckpt
