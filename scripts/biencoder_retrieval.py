@@ -1,12 +1,11 @@
-"""Standalone pretrained Bi-Encoder retrieval over the full product catalog.
-
-Uses SentenceTransformers so each checkpoint's configured pooling module is
-respected. No BM25 candidate generation, task-specific fine-tuning, or cached
-embeddings on disk are involved.
-"""
+"""Standalone pretrained Bi-Encoder retrieval with persistent catalog embedding cache."""
 import gc
+import hashlib
+import json
 import time
+from pathlib import Path
 
+import numpy as np
 import torch
 from sentence_transformers import SentenceTransformer
 from tqdm.auto import tqdm
@@ -18,15 +17,15 @@ from .text_utils import get_item_text, get_query_text
 
 
 DEFAULT_BIENCODER_MODELS = {
-    # Faster option: lower-latency MiniLM-L6.
-    "msmarco_minilm_l6_cos_v5": "sentence-transformers/msmarco-MiniLM-L6-cos-v5",
-    # Accuracy-oriented option: larger/deeper MiniLM-L12.
-    "msmarco_minilm_l12_cos_v5": "sentence-transformers/msmarco-MiniLM-L12-cos-v5",
+    "msmarco_minilm_l6_cos_v5":
+        "sentence-transformers/msmarco-MiniLM-L6-cos-v5",
+    "msmarco_minilm_l12_cos_v5":
+        "sentence-transformers/msmarco-MiniLM-L12-cos-v5",
 }
 
 
 class BiEncoderRetriever:
-    """Encode queries and catalog items independently, then use cosine similarity."""
+    """Encode queries independently and retrieve against cached catalog embeddings."""
 
     def __init__(
         self,
@@ -36,6 +35,8 @@ class BiEncoderRetriever:
         max_seq_length=256,
         batch_size=EMBEDDING_BATCH_SIZE,
         chunk_size=RETRIEVAL_CHUNK_SIZE,
+        use_cache=True,
+        cache_dir="cache/biencoder",
     ):
         if len(catalog) != len(catalog_ids):
             raise ValueError("catalog and catalog_ids must have equal lengths")
@@ -45,24 +46,155 @@ class BiEncoderRetriever:
         self.batch_size = batch_size
         self.chunk_size = chunk_size
         self.model_name = model_name
+        self.max_seq_length = max_seq_length
+        self.use_cache = use_cache
 
         self.model = SentenceTransformer(model_name, device=self.device)
         self.model.max_seq_length = max_seq_length
         self.model.eval()
 
         item_texts = [get_item_text(item) for item in catalog]
-        self.item_embeddings = self.model.encode(
-            item_texts,
-            batch_size=batch_size,
-            show_progress_bar=True,
-            convert_to_tensor=True,
-            normalize_embeddings=True,
-            convert_to_numpy=False,
+        fingerprint = self._make_fingerprint(item_texts)
+
+        self.cache_dir = Path(cache_dir)
+        safe_model_name = model_name.split("/")[-1].replace("/", "_")
+        self.cache_path = (
+            self.cache_dir / f"{safe_model_name}_{fingerprint[:16]}.npy"
         )
+        self.metadata_path = self.cache_path.with_suffix(".json")
+
+        self.cache_info = {
+            "cache_enabled": use_cache,
+            "cache_hit": False,
+            "cache_path": str(self.cache_path),
+            "cache_load_time_sec": 0.0,
+            "catalog_encoding_time_sec": 0.0,
+        }
+
+        if use_cache and self._load_cache(len(item_texts), fingerprint):
+            self.cache_info["cache_hit"] = True
+            print(f"Loaded catalog embeddings from cache: {self.cache_path}")
+        else:
+            print("Building catalog embeddings...")
+            start = time.perf_counter()
+
+            self.item_embeddings = self.model.encode(
+                item_texts,
+                batch_size=batch_size,
+                show_progress_bar=True,
+                convert_to_tensor=True,
+                normalize_embeddings=True,
+                convert_to_numpy=False,
+            )
+
+            self.cache_info["catalog_encoding_time_sec"] = (
+                time.perf_counter() - start
+            )
+
+            if use_cache:
+                self._save_cache(fingerprint)
+
+    def _make_fingerprint(self, item_texts):
+        """Fingerprint model settings, item IDs, and exact item text."""
+        digest = hashlib.sha256()
+
+        settings = {
+            "model_name": self.model_name,
+            "max_seq_length": self.max_seq_length,
+            "num_items": len(item_texts),
+            "catalog_ids": [str(item_id) for item_id in self.ids],
+            "normalization": "l2",
+            "text_builder": "get_item_text_v1",
+        }
+        digest.update(json.dumps(settings, sort_keys=True).encode("utf-8"))
+
+        for item_text in item_texts:
+            digest.update(item_text.encode("utf-8"))
+            digest.update(b"\0")
+
+        return digest.hexdigest()
+
+    def _load_cache(self, expected_size, fingerprint):
+        """Load a matching cache; reject incomplete or incompatible files."""
+        if not self.cache_path.is_file() or not self.metadata_path.is_file():
+            return False
+
+        start = time.perf_counter()
+
+        try:
+            with self.metadata_path.open("r", encoding="utf-8") as file:
+                metadata = json.load(file)
+
+            if metadata.get("fingerprint") != fingerprint:
+                return False
+            if metadata.get("model_name") != self.model_name:
+                return False
+            if metadata.get("max_seq_length") != self.max_seq_length:
+                return False
+            if metadata.get("num_items") != expected_size:
+                return False
+            if metadata.get("normalization") != "l2":
+                return False
+
+            embeddings = np.load(self.cache_path, mmap_mode="r")
+            if embeddings.ndim != 2 or embeddings.shape[0] != expected_size:
+                return False
+            if metadata.get("embedding_dim") != embeddings.shape[1]:
+                return False
+
+            # Disk storage uses FP16; retrieval uses FP32 for stable similarity.
+            self.item_embeddings = torch.from_numpy(
+                np.array(embeddings, dtype=np.float32, copy=True)
+            ).to(self.device)
+
+            self.cache_info["cache_load_time_sec"] = (
+                time.perf_counter() - start
+            )
+            return True
+
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+            print("Cache is invalid or unreadable; rebuilding it.")
+            return False
+
+    def _save_cache(self, fingerprint):
+        """Persist normalized catalog vectors in compact FP16 format."""
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+        embeddings = (
+            self.item_embeddings.detach().cpu().numpy().astype(np.float16)
+        )
+
+        temp_cache = self.cache_path.with_name(
+            self.cache_path.stem + ".tmp.npy"
+        )
+        temp_metadata = self.metadata_path.with_name(
+            self.metadata_path.stem + ".tmp.json"
+        )
+
+        np.save(temp_cache, embeddings)
+
+        metadata = {
+            "fingerprint": fingerprint,
+            "model_name": self.model_name,
+            "max_seq_length": self.max_seq_length,
+            "num_items": len(self.ids),
+            "embedding_dim": int(embeddings.shape[1]),
+            "dtype": "float16",
+            "normalization": "l2",
+        }
+
+        with temp_metadata.open("w", encoding="utf-8") as file:
+            json.dump(metadata, file, indent=2)
+
+        temp_cache.replace(self.cache_path)
+        temp_metadata.replace(self.metadata_path)
+
+        size_mib = self.cache_path.stat().st_size / (1024 ** 2)
+        print(f"Saved catalog embeddings: {self.cache_path} ({size_mib:.1f} MiB)")
 
     @torch.no_grad()
     def retrieve(self, queries, top_k=TOP_K, return_scores=False):
-        """Retrieve top-k items from the entire catalog for every query."""
+        """Retrieve top-k items from the entire catalog."""
         if top_k > len(self.ids):
             raise ValueError(f"top_k={top_k} exceeds catalog size={len(self.ids)}")
 
@@ -78,6 +210,7 @@ class BiEncoderRetriever:
 
         predictions = {}
         scores_by_query = {}
+
         for start in tqdm(
             range(0, len(queries), self.chunk_size),
             desc="Full-catalog Bi-Encoder retrieval",
@@ -86,12 +219,17 @@ class BiEncoderRetriever:
             end = min(start + self.chunk_size, len(queries))
             similarities = query_embeddings[start:end] @ self.item_embeddings.T
             top_scores, top_indices = torch.topk(similarities, k=top_k, dim=1)
+
             top_indices = top_indices.cpu().tolist()
             top_scores = top_scores.float().cpu().tolist()
 
-            for offset, (indices, scores) in enumerate(zip(top_indices, top_scores)):
+            for offset, (indices, scores) in enumerate(
+                zip(top_indices, top_scores)
+            ):
                 query_id = queries[start + offset]["query_id"]
-                predictions[query_id] = [self.ids[index] for index in indices]
+                predictions[query_id] = [
+                    self.ids[index] for index in indices
+                ]
                 scores_by_query[query_id] = scores
 
         if return_scores:
@@ -110,8 +248,10 @@ def run_biencoder_experiment(
     max_seq_length=256,
     batch_size=EMBEDDING_BATCH_SIZE,
     chunk_size=RETRIEVAL_CHUNK_SIZE,
+    use_cache=True,
+    cache_dir="cache/biencoder",
 ):
-    """Run and persist one zero-shot full-catalog Bi-Encoder validation experiment."""
+    """Run one zero-shot full-catalog Bi-Encoder validation experiment."""
     model_key = model_key or model_name.split("/")[-1]
     config = {
         "experiment_id": "BIENCODER",
@@ -124,14 +264,17 @@ def run_biencoder_experiment(
         "embedding_batch_size": batch_size,
         "retrieval_chunk_size": chunk_size,
         "top_k": top_k,
+        "use_embedding_cache": use_cache,
+        "cache_dir": str(cache_dir),
         "evaluation_split": "validation",
         "num_catalog_items": len(catalog),
         "num_validation_queries": len(validation_queries),
     }
 
     with ExperimentRun(config) as run:
-        run.logger.info("Loading model and encoding full catalog: %s", model_name)
+        run.logger.info("Loading model: %s", model_name)
         build_start = time.perf_counter()
+
         retriever = BiEncoderRetriever(
             catalog=catalog,
             catalog_ids=catalog_ids,
@@ -139,10 +282,18 @@ def run_biencoder_experiment(
             max_seq_length=max_seq_length,
             batch_size=batch_size,
             chunk_size=chunk_size,
+            use_cache=use_cache,
+            cache_dir=cache_dir,
         )
         index_build_time = time.perf_counter() - build_start
 
-        run.logger.info("Retrieving validation queries against the full catalog")
+        run.logger.info(
+            "Catalog cache | hit=%s | load=%.3fs | encode=%.3fs",
+            retriever.cache_info["cache_hit"],
+            retriever.cache_info["cache_load_time_sec"],
+            retriever.cache_info["catalog_encoding_time_sec"],
+        )
+
         retrieval_start = time.perf_counter()
         predictions, scores = retriever.retrieve(
             validation_queries, top_k=top_k, return_scores=True
@@ -152,18 +303,26 @@ def run_biencoder_experiment(
         metrics = evaluate_recall(predictions, qrels, k=top_k)
         metrics.update({
             "index_build_time_sec": round(index_build_time, 3),
+            "cache_hit": retriever.cache_info["cache_hit"],
+            "cache_load_time_sec": round(
+                retriever.cache_info["cache_load_time_sec"], 3
+            ),
+            "catalog_encoding_time_sec": round(
+                retriever.cache_info["catalog_encoding_time_sec"], 3
+            ),
             "inference_time_sec": round(retrieval_time, 3),
             "inference_time_per_query_sec": round(
                 retrieval_time / max(len(validation_queries), 1), 6
             ),
         })
+
         run.log_metrics(metrics)
         run.save_predictions(predictions, scores)
         run.logger.info("Bi-Encoder experiment complete: %s", metrics)
-
         del retriever
 
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
     return metrics
