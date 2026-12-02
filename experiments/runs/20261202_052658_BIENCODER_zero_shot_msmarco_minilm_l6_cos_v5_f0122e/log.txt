@@ -1,0 +1,8 @@
+2026-12-02 05:26:58,872 | INFO | Experiment started | run_id=20261202_052658_BIENCODER_zero_shot_msmarco_minilm_l6_cos_v5_f0122e
+2026-12-02 05:26:58,873 | INFO | Configuration snapshot written
+2026-12-02 05:26:58,873 | INFO | Loading model: sentence-transformers/msmarco-MiniLM-L6-cos-v5
+2026-12-02 05:26:59,196 | INFO | Catalog cache | hit=True | load=0.042s | encode=0.000s
+2026-12-02 05:27:01,211 | INFO | Metrics: {'Recall@10': 0.221, 'n_queries': 2000, 'index_build_time_sec': 0.323, 'cache_hit': True, 'cache_load_time_sec': 0.042, 'catalog_encoding_time_sec': 0.0, 'inference_time_sec': 2.008, 'inference_time_per_query_sec': 0.001004}
+2026-12-02 05:27:01,233 | INFO | Predictions saved: experiments/runs/20261202_052658_BIENCODER_zero_shot_msmarco_minilm_l6_cos_v5_f0122e/predictions.csv
+2026-12-02 05:27:01,234 | INFO | Bi-Encoder experiment complete: {'Recall@10': 0.221, 'n_queries': 2000, 'index_build_time_sec': 0.323, 'cache_hit': True, 'cache_load_time_sec': 0.042, 'catalog_encoding_time_sec': 0.0, 'inference_time_sec': 2.008, 'inference_time_per_query_sec': 0.001004}
+2026-12-02 05:27:01,235 | INFO | Experiment finished | status=completed | elapsed_sec=2.366

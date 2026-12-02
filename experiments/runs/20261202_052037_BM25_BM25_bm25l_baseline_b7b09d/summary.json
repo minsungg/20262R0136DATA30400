@@ -1,0 +1,18 @@
+{
+  "run_id": "20261202_052037_BM25_BM25_bm25l_baseline_b7b09d",
+  "experiment_id": "BM25",
+  "name": "BM25_bm25l_baseline",
+  "status": "completed",
+  "started_at": "2026-12-02T05:20:37+00:00",
+  "git_commit": "88dfb42cbb3dc2205c74484018558f6705b3df7d",
+  "run_dir": "experiments/runs/20261202_052037_BM25_BM25_bm25l_baseline_b7b09d",
+  "architecture": "sparse_retrieval",
+  "training_method": "none",
+  "Recall@10": 0.2845,
+  "n_queries": 2000,
+  "index_build_time_sec": 3.4,
+  "inference_time_sec": 3.488,
+  "inference_time_per_query_sec": 0.001744,
+  "finished_at": "2026-12-02T05:20:44+00:00",
+  "elapsed_sec": 6.923
+}
