@@ -153,6 +153,15 @@ class LTRModel(nn.Module):
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.encoder = AutoModel.from_pretrained(model_name)
         self.hidden = self.encoder.config.hidden_size
+
+        # Bi-Encoder uses a frozen pretrained encoder and a trainable shared
+        # projection head. This keeps raw CLS representations stable and cacheable.
+        if architecture == "biencoder":
+            self.encoder.requires_grad_(False)
+            self.projection = nn.Linear(self.hidden, self.hidden, bias=False)
+        else:
+            self.projection = None
+
         self.head = nn.Linear(self.hidden, 1) if architecture == "crossencoder" else None
         self._lateinteraction_cache = None
 
@@ -167,7 +176,12 @@ class LTRModel(nn.Module):
         )
         special_mask = tokens.pop("special_tokens_mask").to(DEVICE)
         tokens = {key: value.to(DEVICE) for key, value in tokens.items()}
-        output = self.encoder(**tokens)
+        if self.architecture == "biencoder":
+            # No encoder gradients: only the projection head is trainable.
+            with torch.no_grad():
+                output = self.encoder(**tokens)
+        else:
+            output = self.encoder(**tokens)
         content_mask = tokens["attention_mask"].bool() & ~special_mask.bool()
         return output.last_hidden_state[:, 0, :], output.last_hidden_state, content_mask
 
@@ -192,9 +206,11 @@ class LTRModel(nn.Module):
         icls, itokens, imask = self._encode(item_texts)
 
         if self.architecture == "biencoder":
+            qvec = self.projection(qcls)
+            ivec = self.projection(icls)
             return (
-                nn.functional.normalize(qcls, dim=-1)
-                * nn.functional.normalize(icls, dim=-1)
+                nn.functional.normalize(qvec, dim=-1)
+                * nn.functional.normalize(ivec, dim=-1)
             ).sum(-1)
 
         # ColBERT-style MaxSim. Special tokens and padding are excluded.
@@ -424,15 +440,20 @@ def train_ltr(
         raise ValueError("No valid training examples were created")
 
     model = LTRModel(architecture, model_name, max_length).to(DEVICE)
-    # Explicitly enable gradients for all model parameters, even if a prior context
-    # or loading configuration left some parameters frozen.
-    model.requires_grad_(True)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
+    # Bi-Encoder: frozen Transformer + trainable projection head.
+    # Cross-Encoder / Late Interaction: train their encoder parameters as before.
+    if architecture != "biencoder":
+        model.requires_grad_(True)
+    trainable_parameters = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_parameters, lr=learning_rate)
     started = time.perf_counter()
 
     for epoch in range(epochs):
         random.Random(seed + epoch).shuffle(examples)
         model.train()
+        if architecture == "biencoder":
+            # Keep dropout disabled in the frozen encoder while training the head.
+            model.encoder.eval()
         batches = range(0, len(examples), batch_size)
         progress = tqdm(
             batches,
