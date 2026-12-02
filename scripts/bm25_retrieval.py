@@ -30,20 +30,30 @@ class BM25Retriever:
 
         self.ids = list(catalog_ids)
         tokens = bm25s.tokenize(
-            [get_item_text(item) for item in catalog], stopwords="en"
+            [get_item_text(item) for item in catalog],
+            stopwords="en",
+            show_progress=False,
         )
         self.method = method
         self.k1 = k1
         self.b = b
         self.index = bm25s.BM25(method=method, k1=k1, b=b)
-        self.index.index(tokens)
+        self.index.index(tokens, show_progress=False)
 
     def retrieve_with_scores(self, queries, top_k=10):
         """Return ranked item IDs and corresponding BM25 scores per query."""
         tokens = bm25s.tokenize(
-            [get_query_text(query) for query in queries], stopwords="en"
+            [get_query_text(query) for query in queries],
+            stopwords="en",
+            show_progress=False,
         )
-        results, scores = self.index.retrieve(tokens, corpus=self.ids, k=top_k)
+        results, scores = self.index.retrieve(
+            tokens,
+            corpus=self.ids,
+            k=top_k,
+            show_progress=False,
+            leave_progress=False,
+        )
         predictions = {
             query["query_id"]: list(results[i])
             for i, query in enumerate(queries)
