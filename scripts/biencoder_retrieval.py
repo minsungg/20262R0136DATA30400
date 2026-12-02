@@ -94,6 +94,21 @@ class BiEncoderRetriever:
             if use_cache:
                 self._save_cache(fingerprint)
 
+    @property
+    def cache_hit(self):
+        """Whether catalog embeddings were loaded from an existing cache."""
+        return self.cache_info["cache_hit"]
+
+    @property
+    def cache_load_time_sec(self):
+        """Time spent loading catalog embeddings from disk."""
+        return self.cache_info["cache_load_time_sec"]
+
+    @property
+    def catalog_encoding_time_sec(self):
+        """Time spent encoding catalog items when building the cache."""
+        return self.cache_info["catalog_encoding_time_sec"]
+
     def _make_fingerprint(self, item_texts):
         """Fingerprint model settings, item IDs, and exact item text."""
         digest = hashlib.sha256()
