@@ -19,8 +19,6 @@ from .text_utils import get_item_text, get_query_reviews
 DEFAULT_BIENCODER_MODELS = {
     "msmarco_minilm_l6_cos_v5":
         "sentence-transformers/msmarco-MiniLM-L6-cos-v5",
-    "msmarco_minilm_l12_cos_v5":
-        "sentence-transformers/msmarco-MiniLM-L12-cos-v5",
 }
 
 
@@ -35,6 +33,7 @@ class BiEncoderRetriever:
         max_seq_length=256,
         batch_size=EMBEDDING_BATCH_SIZE,
         chunk_size=RETRIEVAL_CHUNK_SIZE,
+        aggregation_top_n=1,
         use_cache=True,
         cache_dir="cache/biencoder",
     ):
@@ -47,6 +46,11 @@ class BiEncoderRetriever:
         self.ids = list(catalog_ids)
         self.batch_size = batch_size
         self.chunk_size = chunk_size
+        if not 1 <= aggregation_top_n <= 5:
+            raise ValueError(
+                f"aggregation_top_n must be between 1 and 5, got {aggregation_top_n}"
+            )
+        self.aggregation_top_n = aggregation_top_n
         self.model_name = model_name
         self.max_seq_length = max_seq_length
         self.use_cache = use_cache
@@ -238,7 +242,7 @@ class BiEncoderRetriever:
 
     @torch.no_grad()
     def retrieve(self, queries, top_k=TOP_K, return_scores=False):
-        """Encode five reviews independently and average their item similarities."""
+        """Average each item's top-N similarities across the five reviews."""
         if top_k < 1 or top_k > len(self.ids):
             raise ValueError(f"top_k must be between 1 and {len(self.ids)}, got {top_k}")
         predictions, scores_by_query = {}, {}
@@ -252,9 +256,13 @@ class BiEncoderRetriever:
                 review for query in batch for review in get_query_reviews(query)
             ]
             review_embeddings = self._encode_texts(review_texts).view(len(batch), 5, -1)
-            similarities = torch.einsum(
+            review_similarities = torch.einsum(
                 "qrd,nd->qrn", review_embeddings, self.item_embeddings
-            ).mean(dim=1)
+            )
+            top_review_similarities = torch.topk(
+                review_similarities, k=self.aggregation_top_n, dim=1
+            ).values
+            similarities = top_review_similarities.mean(dim=1)
             top_scores, top_indices = torch.topk(similarities, k=top_k, dim=1)
             for offset, (indices, scores) in enumerate(zip(
                 top_indices.cpu().tolist(), top_scores.float().cpu().tolist()
@@ -279,6 +287,7 @@ def run_biencoder_experiment(
     max_seq_length=256,
     batch_size=EMBEDDING_BATCH_SIZE,
     chunk_size=RETRIEVAL_CHUNK_SIZE,
+    aggregation_top_n=1,
     use_cache=True,
     cache_dir="cache/biencoder",
 ):
@@ -290,7 +299,8 @@ def run_biencoder_experiment(
         "architecture": "biencoder",
         "training_method": "none",
         "candidate_generation": "full_catalog",
-        "query_aggregation": "five_review_mean_similarity",
+        "query_aggregation": "top_n_review_mean_similarity",
+        "aggregation_top_n": aggregation_top_n,
         "model_name": model_name,
         "max_seq_length": max_seq_length,
         "embedding_batch_size": batch_size,
@@ -314,6 +324,7 @@ def run_biencoder_experiment(
             max_seq_length=max_seq_length,
             batch_size=batch_size,
             chunk_size=chunk_size,
+            aggregation_top_n=aggregation_top_n,
             use_cache=use_cache,
             cache_dir=cache_dir,
         )
