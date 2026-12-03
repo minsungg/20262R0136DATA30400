@@ -39,7 +39,8 @@ BM25는 두 리뷰 집계 방식을 지원합니다.
 
 ### Fine-tuning 설정
 
-- Bi-Encoder: `TRAIN_ENCODER=False`이면 projection head만 학습하고, `True`이면 Transformer 전체도 학습합니다.
+- Zero-shot Bi-Encoder 후보: `sentence-transformers/msmarco-MiniLM-L6-cos-v5` (CLS pooling), `facebook/contriever-msmarco` (attention-mask mean pooling). `BIENCODER_MODEL_KEY`로 선택합니다.
+- Bi-Encoder LTR: `TRAIN_ENCODER=False`이면 projection head만 학습하고, `True`이면 Transformer 전체도 학습합니다.
 - Late Interaction: `LI_LTR_TRAIN_ENCODER=False`이면 token projection만 학습하고, `True`이면 Transformer 전체도 학습합니다.
 - Encoder와 projection layer에는 별도의 learning rate를 설정할 수 있습니다.
 - Full Transformer fine-tuning은 GPU 메모리를 더 많이 사용합니다. OOM이 발생하면 batch size를 줄입니다.
@@ -48,7 +49,7 @@ BM25는 두 리뷰 집계 방식을 지원합니다.
 
 모든 cache는 로컬 `cache/` 아래에 저장되며 `.gitignore`에 포함되어 Git에 커밋되지 않습니다.
 
-- `cache/biencoder/`: zero-shot Bi-Encoder catalog CLS vectors와 fine-tuned Bi-Encoder의 고정된 encoder CLS vectors. Head-only 학습은 frozen encoder cache를 학습 중에도 재사용하고, full fine-tuning은 학습 중 cache를 우회한 뒤 학습 완료 모델의 inference cache를 생성합니다.
+- `cache/biencoder/`: zero-shot Bi-Encoder catalog vectors (pooling mode별 cache 분리)와 fine-tuned Bi-Encoder의 고정된 encoder CLS vectors. Head-only 학습은 frozen encoder cache를 학습 중에도 재사용하고, full fine-tuning은 학습 중 cache를 우회한 뒤 학습 완료 모델의 inference cache를 생성합니다.
 - `cache/late_interaction/`: frozen Late Interaction catalog token vectors
 - `cache/late_interaction_ltr/`: fine-tuned Late Interaction의 projected token vectors. 모델 가중치 fingerprint별 SQLite 파일로 분리됩니다.
 
