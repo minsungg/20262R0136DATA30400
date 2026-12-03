@@ -39,9 +39,9 @@ Fine-tuned Bi-Encoder는 BM25 train/validation 후보군을 사용합니다. 후
 ### Fine-tuning 설정
 
 - Zero-shot Bi-Encoder 후보: `sentence-transformers/msmarco-MiniLM-L6-cos-v5` (CLS pooling), `facebook/contriever-msmarco` (attention-mask mean pooling). `BIENCODER_MODEL_KEY`로 선택합니다.
-- Bi-Encoder LTR: `TRAIN_ENCODER=False`이면 projection head만 학습하고, `True`이면 Transformer 전체도 학습합니다.
-- Encoder와 projection layer에는 별도의 learning rate를 설정할 수 있습니다.
-- Full Transformer fine-tuning은 GPU 메모리를 더 많이 사용합니다. OOM이 발생하면 batch size를 줄입니다.
+- Bi-Encoder LTR은 별도 projection head 없이 Transformer의 CLS embedding을 L2 정규화한 뒤 cosine similarity로 직접 점수를 계산합니다.
+- Fine-tuning 시 Transformer 전체를 학습하며, `LEARNING_RATE`가 encoder의 learning rate입니다.
+- Encoder 전체를 학습하므로 GPU 메모리를 더 많이 사용합니다. OOM이 발생하면 batch size를 줄입니다.
 
 
 ### Hybrid BM25 + Dense → Cross-Encoder
@@ -59,7 +59,7 @@ Fine-tuned Bi-Encoder는 BM25 train/validation 후보군을 사용합니다. 후
 모든 cache는 로컬 `cache/` 아래에 저장되며 `.gitignore`에 포함되어 Git에 커밋되지 않습니다.
 
 - `cache/hybrid_dense/`: Hybrid pipeline의 모델별 전체 catalog dense vectors. Contriever와 MiniLM L12는 pooling/정규화 설정을 별도로 기록합니다.
-- `cache/biencoder/`: zero-shot Bi-Encoder catalog vectors (pooling mode별 cache 분리)와 fine-tuned Bi-Encoder의 고정된 encoder CLS vectors. Head-only 학습은 frozen encoder cache를 학습 중에도 재사용하고, full fine-tuning은 학습 중 cache를 우회한 뒤 학습 완료 모델의 inference cache를 생성합니다.
+- `cache/biencoder/`: zero-shot Bi-Encoder catalog vectors (pooling mode별 cache 분리)와 fine-tuned Bi-Encoder의 고정된 encoder CLS vectors. Fine-tuning 중에는 encoder 가중치가 바뀌므로 cache를 사용하지 않고, 학습 완료 후 inference cache를 생성합니다.
 
 Catalog cache는 작은 batch 단위로 생성해 GPU 메모리에 전체 catalog embedding을 한꺼번에 올리지 않습니다. Fine-tuning 중에는 encoder/projection 가중치가 바뀌므로 stale item embedding cache를 사용하지 않습니다. 학습이 끝난 뒤 고정된 가중치로 inference cache를 생성합니다.
 
