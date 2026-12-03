@@ -61,7 +61,7 @@ Fine-tuned Bi-Encoder는 BM25 train/validation 후보군을 사용합니다. 후
 - `cache/hybrid_dense/`: Hybrid pipeline의 모델별 전체 catalog dense vectors. Contriever와 MiniLM L12는 pooling/정규화 설정을 별도로 기록합니다.
 - `cache/biencoder/`: zero-shot Bi-Encoder catalog vectors (pooling mode별 cache 분리)와 fine-tuned Bi-Encoder의 고정된 encoder CLS vectors. Fine-tuning 중에는 encoder 가중치가 바뀌므로 cache를 사용하지 않고, 학습 완료 후 inference cache를 생성합니다.
 
-Catalog cache는 작은 batch 단위로 생성해 GPU 메모리에 전체 catalog embedding을 한꺼번에 올리지 않습니다. Fine-tuning 중에는 encoder/projection 가중치가 바뀌므로 stale item embedding cache를 사용하지 않습니다. 학습이 끝난 뒤 고정된 가중치로 inference cache를 생성합니다.
+Catalog cache는 작은 batch 단위로 생성해 GPU 메모리에 전체 catalog embedding을 한꺼번에 올리지 않습니다. Fine-tuning 중에는 encoder 가중치가 바뀌므로 stale item embedding cache를 사용하지 않습니다. 학습이 끝난 뒤 고정된 가중치로 inference cache를 생성합니다.
 
 ## Experiment tracking
 
