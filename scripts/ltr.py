@@ -1,8 +1,4 @@
-"""Learning-to-rank Bi-Encoder with optional full Transformer fine-tuning.
-
-By default the pretrained Transformer is frozen and only the projection head is
-trained. Set train_encoder=True to fine-tune the complete Transformer as well.
-"""
+"""Learning-to-rank Bi-Encoder fine-tuning with direct CLS cosine similarity."""
 import random
 import time
 import hashlib
@@ -24,11 +20,10 @@ OBJECTIVES = ("pointwise", "pairwise", "listwise")
 
 
 class BiEncoderEmbeddingCache:
-    """Persistent cache for frozen Transformer CLS embeddings.
+    """Persistent cache for fixed Transformer CLS embeddings used at inference.
 
-    The cache deliberately excludes the trainable projection head, allowing
-    embeddings to survive new LTR head training runs. Query and item CLS
-    vectors are stored separately as float16 SQLite blobs.
+    Query and item CLS vectors are stored separately as float16 SQLite blobs.
+    Training never reads this cache because encoder weights change per step.
     """
 
     def __init__(self, model, cache_dir="cache/biencoder"):
@@ -56,7 +51,7 @@ class BiEncoderEmbeddingCache:
         digest.update(str(self.model.tokenizer.name_or_path).encode("utf-8"))
         digest.update(str(self.model.max_length).encode("utf-8"))
         digest.update(str(self.model.hidden).encode("utf-8"))
-        digest.update(b"biencoder_frozen_encoder_cls_only_fp16_five_review_v3")
+        digest.update(b"biencoder_finetuned_encoder_cls_fp16_five_review_v4")
         for name, tensor in sorted(self.model.encoder.state_dict().items()):
             digest.update(name.encode("utf-8"))
             raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy()
@@ -155,9 +150,7 @@ class LTRModel(nn.Module):
         architecture,
         model_name=BASE_MODEL_NAME,
         max_length=256,
-        projection_dim=128,
         aggregation_top_n=1,
-        train_encoder=False,
     ):
         super().__init__()
         if architecture not in ARCHITECTURES:
@@ -170,15 +163,8 @@ class LTRModel(nn.Module):
         if not 1 <= aggregation_top_n <= 5:
             raise ValueError(f"aggregation_top_n must be between 1 and 5, got {aggregation_top_n}")
         self.aggregation_top_n = aggregation_top_n
-        self.train_encoder = bool(train_encoder)
-        self.projection_dim = int(projection_dim)
-        if self.projection_dim <= 0:
-            raise ValueError("projection_dim must be positive")
-
-        # Preserve the historical head-only mode by default. Full fine-tuning
-        # enables gradients for every Transformer parameter.
-        self.encoder.requires_grad_(self.train_encoder)
-        self.projection = nn.Linear(self.hidden, self.projection_dim)
+        # Fine-tune the Transformer directly; there is no projection head.
+        self.encoder.requires_grad_(True)
         self._biencoder_cache = None
 
     def _encode(self, texts):
@@ -192,17 +178,12 @@ class LTRModel(nn.Module):
         )
         special_mask = tokens.pop("special_tokens_mask").to(DEVICE)
         tokens = {key: value.to(DEVICE) for key, value in tokens.items()}
-        # Build an autograd graph only when the Transformer is trainable.
-        if self.train_encoder:
-            output = self.encoder(**tokens)
-        else:
-            with torch.no_grad():
-                output = self.encoder(**tokens)
+        output = self.encoder(**tokens)
         content_mask = tokens["attention_mask"].bool() & ~special_mask.bool()
         return output.last_hidden_state[:, 0, :], output.last_hidden_state, content_mask
 
     def score_pairs(self, query_review_groups, item_texts, aggregation_top_n=None):
-        """Score pairs using cached frozen CLS vectors and a trainable projection."""
+        """Score pairs with cosine similarity between normalized CLS vectors."""
         if len(query_review_groups) != len(item_texts):
             raise ValueError("query_review_groups and item_texts must have equal lengths")
         if any(len(reviews) != 5 for reviews in query_review_groups):
@@ -214,21 +195,12 @@ class LTRModel(nn.Module):
         review_to_index = {text: i for i, text in enumerate(unique_reviews)}
         item_to_index = {text: i for i, text in enumerate(unique_items)}
 
-        # Cache base CLS vectors only when the Transformer is frozen. With
-        # full fine-tuning, encoder weights change after every optimizer step,
-        # so caching would silently make later batches use stale representations.
-        if self.train_encoder or self._biencoder_cache is None:
-            qcls, _, _ = self._encode(unique_reviews)
-            icls, _, _ = self._encode(unique_items)
-        else:
-            qcls = self._biencoder_cache.get_many(
-                unique_reviews, role="query"
-            )
-            icls = self._biencoder_cache.get_many(
-                unique_items, role="item"
-            )
-        qvec = nn.functional.normalize(self.projection(qcls), p=2, dim=-1)
-        ivec = nn.functional.normalize(self.projection(icls), p=2, dim=-1)
+        # Training always recomputes CLS vectors because the Transformer is
+        # updated by every optimizer step; cached vectors would become stale.
+        qcls, _, _ = self._encode(unique_reviews)
+        icls, _, _ = self._encode(unique_items)
+        qvec = nn.functional.normalize(qcls, p=2, dim=-1)
+        ivec = nn.functional.normalize(icls, p=2, dim=-1)
         query_indices = torch.tensor(
             [[review_to_index[text] for text in reviews] for reviews in query_review_groups],
             dtype=torch.long, device=DEVICE,
@@ -275,10 +247,10 @@ class LTRModel(nn.Module):
                 desc="BiEncoder item cache",
             )
             query_vectors = nn.functional.normalize(
-                self.projection(query_cls), p=2, dim=-1
+                query_cls, p=2, dim=-1
             ).view(len(query_review_groups), 5, -1)
             item_vectors = nn.functional.normalize(
-                self.projection(item_cls), p=2, dim=-1
+                item_cls, p=2, dim=-1
             )
         else:
             def encode_cls(texts, label):
@@ -289,10 +261,10 @@ class LTRModel(nn.Module):
                 ):
                     cls, _, _ = self._encode(texts[start : start + batch_size])
                     chunks.append(nn.functional.normalize(
-                        self.projection(cls), p=2, dim=-1
+                        cls, p=2, dim=-1
                     ))
                 if not chunks:
-                    return torch.empty((0, self.projection_dim), device=DEVICE)
+                    return torch.empty((0, self.hidden), device=DEVICE)
                 return torch.cat(chunks, dim=0)
 
             query_vectors = encode_cls(
@@ -406,11 +378,7 @@ def train_ltr(
     max_length=256,
     seed=42,
     hard_negative_candidates=None,
-    projection_dim=128,
     aggregation_top_n=1,
-    embedding_cache_dir="cache/biencoder",
-    train_encoder=False,
-    encoder_learning_rate=2e-5,
 ):
     if architecture != "biencoder":
         raise ValueError(f"Only 'biencoder' is currently supported, got: {architecture!r}")
@@ -424,37 +392,20 @@ def train_ltr(
         architecture=architecture,
         model_name=model_name,
         max_length=max_length,
-        projection_dim=projection_dim,
         aggregation_top_n=aggregation_top_n,
-        train_encoder=train_encoder,
     ).to(DEVICE)
-    if train_encoder:
-        # Encoder embeddings change during optimization; do not attach a cache.
-        model._biencoder_cache = None
-        optimizer = torch.optim.AdamW(
-            [
-                {"params": model.encoder.parameters(), "lr": encoder_learning_rate},
-                {"params": model.projection.parameters(), "lr": learning_rate},
-            ]
-        )
-    else:
-        # Frozen encoder outputs are invariant, so safely reuse persistent CLS
-        # vectors across batches, epochs, and later inference.
-        model._biencoder_cache = BiEncoderEmbeddingCache(
-            model, cache_dir=embedding_cache_dir
-        )
-        optimizer = torch.optim.AdamW(
-            model.projection.parameters(), lr=learning_rate
-        )
+    # The entire Transformer is fine-tuned. No embedding cache is used during
+    # training because its CLS representations change after every update.
+    model._biencoder_cache = None
+    optimizer = torch.optim.AdamW(
+        model.encoder.parameters(), lr=learning_rate
+    )
     started = time.perf_counter()
 
     for epoch in range(epochs):
         random.Random(seed + epoch).shuffle(examples)
         model.train()
-        # Keep dropout disabled only in head-only mode. In full fine-tuning,
-        # the Transformer follows training mode and receives gradients.
-        if not model.train_encoder:
-            model.encoder.eval()
+        # The Transformer remains in training mode, including its dropout layers.
         batches = range(0, len(examples), batch_size)
         progress = tqdm(
             batches,
