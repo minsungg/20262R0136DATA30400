@@ -120,9 +120,11 @@ class LateInteractionLTRModel(nn.Module):
         return digest.hexdigest()[:24]
 
     def _open_cache(self):
-        fingerprint = self._fingerprint()
-        if self.connection is not None and self._cache_fingerprint == fingerprint:
+        # Model weights are fixed once inference/cache preparation begins.
+        # Compute the expensive weight fingerprint only when opening the cache.
+        if self.connection is not None:
             return
+        fingerprint = self._fingerprint()
         self.close_cache()
         self._cache_fingerprint = fingerprint
         db_path = self.cache_dir / f"{fingerprint}.sqlite"
@@ -184,11 +186,26 @@ class LateInteractionLTRModel(nn.Module):
     @torch.no_grad()
     def prepare_item_cache(self, item_texts, batch_size=16,
                            desc="Precomputing fine-tuned Late Interaction item embeddings"):
-        before = 0
+        item_texts = list(item_texts)
         self._open_cache()
-        before = self.connection.execute("SELECT COUNT(*) FROM item_embeddings").fetchone()[0]
-        self._get_cached_item_vectors(list(item_texts), batch_size, desc)
-        after = self.connection.execute("SELECT COUNT(*) FROM item_embeddings").fetchone()[0]
+        before = self.connection.execute(
+            "SELECT COUNT(*) FROM item_embeddings"
+        ).fetchone()[0]
+
+        # Keep only one small chunk of token vectors in memory at a time.
+        for start in tqdm(
+            range(0, len(item_texts), batch_size),
+            desc=desc,
+            unit="batch",
+        ):
+            self._get_cached_item_vectors(
+                item_texts[start : start + batch_size],
+                batch_size=batch_size,
+            )
+
+        after = self.connection.execute(
+            "SELECT COUNT(*) FROM item_embeddings"
+        ).fetchone()[0]
         return max(after - before, 0)
 
     @torch.no_grad()
@@ -241,6 +258,13 @@ def train_late_interaction_ltr(
 ):
     if objective not in OBJECTIVES:
         raise ValueError(f"Unsupported objective: {objective}")
+    if negatives < 1:
+        raise ValueError("negatives must be at least 1 for ranking objectives")
+    if epochs < 1 or batch_size < 1:
+        raise ValueError("epochs and batch_size must be positive")
+    if learning_rate <= 0 or (train_encoder and encoder_learning_rate <= 0):
+        raise ValueError("Learning rates must be positive")
+
     examples = _sample_examples(
         train_queries, catalog, negatives, seed, hard_negative_candidates
     )
