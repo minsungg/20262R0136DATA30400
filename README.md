@@ -48,7 +48,7 @@ BM25는 두 리뷰 집계 방식을 지원합니다.
 
 모든 cache는 로컬 `cache/` 아래에 저장되며 `.gitignore`에 포함되어 Git에 커밋되지 않습니다.
 
-- `cache/biencoder/`: zero-shot Bi-Encoder catalog CLS vectors 및 frozen encoder CLS representations
+- `cache/biencoder/`: zero-shot Bi-Encoder catalog CLS vectors와 fine-tuned Bi-Encoder의 고정된 encoder CLS vectors. Head-only 학습은 frozen encoder cache를 학습 중에도 재사용하고, full fine-tuning은 학습 중 cache를 우회한 뒤 학습 완료 모델의 inference cache를 생성합니다.
 - `cache/late_interaction/`: frozen Late Interaction catalog token vectors
 - `cache/late_interaction_ltr/`: fine-tuned Late Interaction의 projected token vectors. 모델 가중치 fingerprint별 SQLite 파일로 분리됩니다.
 
