@@ -13,6 +13,12 @@ def get_query_reviews(instance):
             f"Expected exactly five reviews for query {instance.get('query_id')}, "
             f"got {len(reviews)}"
         )
+    empty_indices = [i for i, review in enumerate(reviews) if not review]
+    if empty_indices:
+        raise ValueError(
+            f"Query {instance.get('query_id')} contains empty review text "
+            f"at zero-based positions {empty_indices}"
+        )
     return reviews
 
 
