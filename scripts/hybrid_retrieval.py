@@ -286,7 +286,9 @@ def run_hybrid_crossencoder_experiment(
     bm25_hit = {qid for qid, items in bm25_top_hybrid_budget.items() if gold.get(qid, set()) & set(items)}
     hybrid_hit = {qid for qid, items in hybrid_candidates.items() if gold.get(qid, set()) & set(items)}
     bm25_ce_hit = {qid for qid, items in bm25_ce.items() if gold.get(qid, set()) & set(items)}
-    hybrid_ce_hit = {qid for qid, items in hybrid_candidates.items() if gold.get(qid, set()) & set(items[:final_k])}
+    hybrid_ce_hit = {qid for qid, items in hybrid_ce.items() if gold.get(qid, set()) & set(items)}
+    bm25_pre_top10_hit = {qid for qid, items in bm25_top_hybrid_budget.items() if gold.get(qid, set()) & set(items[:final_k])}
+    hybrid_pre_top10_hit = {qid for qid, items in hybrid_candidates.items() if gold.get(qid, set()) & set(items[:final_k])}
     metrics["candidate_changes"] = {
         "hybrid_new_gold_queries_vs_bm25": len(hybrid_hit-bm25_hit),
         "hybrid_lost_gold_queries_vs_bm25": len(bm25_hit-hybrid_hit),
