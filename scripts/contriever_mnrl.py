@@ -51,9 +51,16 @@ class ContrieverMNRL:
             outputs.append(scores.float().cpu().tolist())
         return outputs
 
-def _mnrl_loss(logits, positive_ids):
-    positive_mask = torch.tensor([[left == right for right in positive_ids] for left in positive_ids], dtype=torch.bool, device=logits.device)
-    numerator = torch.logsumexp(logits.masked_fill(~positive_mask, float("-inf")), dim=1)
+def _mnrl_loss(logits, query_positive_ids, candidate_item_ids):
+    positive_mask = torch.tensor(
+        [[gold_id == candidate_id for candidate_id in candidate_item_ids]
+         for gold_id in query_positive_ids],
+        dtype=torch.bool,
+        device=logits.device,
+    )
+    numerator = torch.logsumexp(
+        logits.masked_fill(~positive_mask, float("-inf")), dim=1
+    )
     denominator = torch.logsumexp(logits, dim=1)
     return (denominator - numerator).mean()
 
@@ -90,7 +97,7 @@ def train_contriever_mnrl(train_queries, catalog, epochs=3, batch_size=64, learn
                 query_vectors = model._encode(query_texts)
                 item_vectors = model._encode(item_texts)
                 logits = (query_vectors @ item_vectors.T) * 20.0
-                loss = _mnrl_loss(logits, positive_ids)
+                loss = _mnrl_loss(logits, positive_ids, unique_positive_ids)
             optimizer.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.step(optimizer)
