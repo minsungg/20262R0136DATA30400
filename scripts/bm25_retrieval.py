@@ -53,31 +53,51 @@ class BM25Retriever:
     def retrieve_with_scores(self, queries, top_k=10, aggregation_mode=None):
         """Rank by mean per-review BM25 score.
 
-        exact: score every catalog item for every review before averaging.
-        candidate: union each review's Top-C candidates and treat omitted
-        review-item scores as zero (a faster approximation).
+        Exact mode processes one query at a time and retains only its final Top-k
+        results, bounding peak memory. Candidate mode uses a Top-C union and
+        treats omitted review-item scores as zero.
         """
         mode = aggregation_mode or self.aggregation_mode
         if mode not in ("exact", "candidate"):
             raise ValueError("aggregation_mode must be 'exact' or 'candidate'")
         if top_k < 1:
             raise ValueError("top_k must be positive")
+        if top_k > len(self.ids):
+            raise ValueError(f"top_k={top_k} exceeds catalog size={len(self.ids)}")
 
-        review_texts = [
-            review for query in queries for review in get_query_reviews(query)
-        ]
         predictions, score_map = {}, {}
-        accumulated = [dict() for _ in queries]
-        candidate_k = (
-            len(self.ids) if mode == "exact"
-            else min(len(self.ids), max(top_k * self.candidate_multiplier, top_k))
+        candidate_k = len(self.ids) if mode == "exact" else min(
+            len(self.ids), max(top_k * self.candidate_multiplier, top_k)
         )
 
+        if mode == "exact":
+            for query in queries:
+                totals = {}
+                reviews = get_query_reviews(query)
+                for start in range(0, len(reviews), self.review_batch_size):
+                    batch_reviews = reviews[start:start + self.review_batch_size]
+                    tokens = bm25s.tokenize(batch_reviews, stopwords="en", show_progress=False)
+                    results, scores = self.index.retrieve(
+                        tokens, corpus=self.ids, k=candidate_k,
+                        show_progress=False, leave_progress=False,
+                    )
+                    for item_ids, item_scores in zip(results, scores):
+                        for item_id, score in zip(item_ids, item_scores):
+                            totals[item_id] = totals.get(item_id, 0.0) + float(score)
+                ranked = sorted(
+                    ((item_id, total / 5.0) for item_id, total in totals.items()),
+                    key=lambda pair: pair[1], reverse=True
+                )[:top_k]
+                qid = query["query_id"]
+                predictions[qid] = [item_id for item_id, _ in ranked]
+                score_map[qid] = [float(score) for _, score in ranked]
+            return predictions, score_map
+
+        accumulated = [dict() for _ in queries]
+        review_texts = [review for query in queries for review in get_query_reviews(query)]
         for start in range(0, len(review_texts), self.review_batch_size):
             batch_reviews = review_texts[start:start + self.review_batch_size]
-            tokens = bm25s.tokenize(
-                batch_reviews, stopwords="en", show_progress=False
-            )
+            tokens = bm25s.tokenize(batch_reviews, stopwords="en", show_progress=False)
             results, scores = self.index.retrieve(
                 tokens, corpus=self.ids, k=candidate_k,
                 show_progress=False, leave_progress=False,
@@ -86,7 +106,6 @@ class BM25Retriever:
                 bucket = accumulated[(start + offset) // 5]
                 for item_id, score in zip(item_ids, item_scores):
                     bucket[item_id] = bucket.get(item_id, 0.0) + float(score)
-
         for query, totals in zip(queries, accumulated):
             ranked = sorted(
                 ((item_id, total / 5.0) for item_id, total in totals.items()),
