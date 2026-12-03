@@ -8,11 +8,11 @@
 - 공통 코드와 retrieval 모듈은 `scripts/`에 위치합니다.
 
 ## Query representation
-각 query의 5개 리뷰를 하나의 문자열로 합치지 않고 독립된 입력으로 처리합니다. TF-IDF, BM25, zero-shot Bi-Encoder 및 fine-tuned Bi-Encoder 모두 리뷰별 item 점수를 계산한 뒤 산술평균하여 최종 순위를 결정합니다.
+각 query의 5개 리뷰를 하나의 문자열로 합치지 않고 독립된 입력으로 처리합니다. 모든 retrieval 모델(TF-IDF, BM25, zero-shot Bi-Encoder, fine-tuned Bi-Encoder)은 각 item에 대한 리뷰별 점수를 계산한 뒤, 점수가 높은 상위 N개를 평균하여 최종 순위를 결정합니다. `REVIEW_AGGREGATION_TOP_N`에서 N을 1~5로 설정하며, 기본값 1은 최댓값, 5는 다섯 리뷰 전체 평균과 같습니다.
 
 BM25는 두 집계 모드를 지원합니다.
-- `exact`: 리뷰마다 전체 catalog의 BM25 점수를 계산한 뒤 5개 점수를 평균합니다.
-- `candidate`: 리뷰별 Top-C 후보의 합집합을 만든 뒤, 후보에 포함되지 않은 리뷰의 점수는 0으로 간주해 평균합니다. 더 빠르지만 근사 방식입니다.
+- `exact`: 리뷰마다 전체 catalog의 BM25 점수를 계산한 뒤 item별 상위 N개 점수를 평균합니다.
+- `candidate`: 리뷰별 Top-C 후보의 합집합을 만든 뒤, 후보에 포함되지 않은 리뷰의 점수는 0으로 간주하고 상위 N개 점수를 평균합니다. 더 빠르지만 근사 방식입니다.
 
 노트북의 `BM25_AGGREGATION_MODE`에서 선택할 수 있으며, BM25 grid 실험은 두 모드를 모두 비교합니다.
 
