@@ -14,7 +14,7 @@ import torch
 from transformers import AutoModel, AutoTokenizer
 from tqdm.auto import tqdm
 
-from .config import DEVICE, TOP_K, EMBEDDING_BATCH_SIZE
+from .config import DEVICE, TOP_K
 from .evaluation import evaluate_recall
 from .experiment.runner import ExperimentRun
 from .text_utils import get_item_text, get_query_reviews
