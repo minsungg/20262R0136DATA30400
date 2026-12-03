@@ -10,7 +10,10 @@ from .experiment.runner import ExperimentRun
 
 
 class TFIDFRetriever:
-    def __init__(self, catalog, catalog_ids, max_features=None, ngram_range=(1, 2)):
+    def __init__(self, catalog, catalog_ids, max_features=None, ngram_range=(1, 2), aggregation_top_n=1):
+        if not 1 <= aggregation_top_n <= 5:
+            raise ValueError(f"aggregation_top_n must be between 1 and 5, got {aggregation_top_n}")
+        self.aggregation_top_n = aggregation_top_n
         self.ids = list(catalog_ids)
         if len(catalog) != len(self.ids):
             raise ValueError("catalog and catalog_ids must have equal lengths")
@@ -23,7 +26,7 @@ class TFIDFRetriever:
         self.catalog_vectors = self.vectorizer.fit_transform(texts)
 
     def retrieve_with_scores(self, queries, top_k=10):
-        """Average the five independent review-to-item TF-IDF cosine scores."""
+        """Average each item's top-N independent review-to-item cosine scores."""
         if top_k < 1 or top_k > len(self.ids):
             raise ValueError(f"top_k must be between 1 and {len(self.ids)}, got {top_k}")
         review_texts = [
@@ -33,9 +36,11 @@ class TFIDFRetriever:
         similarities = review_vectors @ self.catalog_vectors.T
         predictions, score_map = {}, {}
         for i, query in enumerate(queries):
-            averaged = np.asarray(
-                similarities[i * 5:(i + 1) * 5].mean(axis=0)
-            ).ravel()
+            review_scores = similarities[i * 5:(i + 1) * 5].toarray()
+            top_review_scores = np.partition(
+                review_scores, kth=5 - self.aggregation_top_n, axis=0
+            )[-self.aggregation_top_n:]
+            averaged = top_review_scores.mean(axis=0)
             indices = np.argsort(averaged)[::-1][:top_k]
             qid = query["query_id"]
             predictions[qid] = [self.ids[j] for j in indices]
@@ -55,6 +60,7 @@ def run_tfidf_experiment(
     top_k=10,
     max_features=None,
     ngram_range=(1, 2),
+    aggregation_top_n=1,
     experiment_root="experiments",
     experiment_id="TFIDF",
     name="TFIDF_baseline",
@@ -66,7 +72,8 @@ def run_tfidf_experiment(
         "architecture": "sparse_retrieval",
         "training_method": "none",
         "retriever": "TF-IDF",
-        "query_representation": "five_independent_reviews_mean_score",
+        "query_representation": "top_n_of_five_independent_review_scores",
+        "aggregation_top_n": aggregation_top_n,
         "max_features": max_features,
         "ngram_range": list(ngram_range),
         "top_k": top_k,
@@ -79,7 +86,8 @@ def run_tfidf_experiment(
         run.logger.info("Building TF-IDF index")
         index_start = perf_counter()
         retriever = TFIDFRetriever(
-            catalog, catalog_ids, max_features=max_features, ngram_range=ngram_range
+            catalog, catalog_ids, max_features=max_features, ngram_range=ngram_range,
+            aggregation_top_n=aggregation_top_n,
         )
         index_build_time = perf_counter() - index_start
         run.logger.info("TF-IDF index built in %.3f sec", index_build_time)
