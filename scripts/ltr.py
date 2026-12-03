@@ -96,7 +96,11 @@ class BiEncoderEmbeddingCache:
                 missing_by_hash.setdefault(text_hash, text)
         missing = list(missing_by_hash.items())
 
-        if missing:
+        # Cache lookups also happen inside every LTR training batch. Keep
+        # those calls silent by default; otherwise tqdm creates a fresh pair
+        # of progress bars for every optimizer step. Pass desc explicitly
+        # only for standalone cache warm-up / inference operations.
+        if missing and desc is not None:
             print(
                 f"BiEncoder {role} cache: encoding {len(missing)} new "
                 f"text(s); {len(found)} already cached."
@@ -107,7 +111,7 @@ class BiEncoderEmbeddingCache:
             iterator,
             desc=desc or f"BiEncoder {role} cache",
             unit="batch",
-            disable=desc is None,
+            disable=(desc is None or not missing),
         ):
             batch = missing[start : start + batch_size]
             batch_texts = [text for _, text in batch]
@@ -214,10 +218,10 @@ class LTRModel(nn.Module):
             icls, _, _ = self._encode(unique_items)
         else:
             qcls = self._biencoder_cache.get_many(
-                unique_reviews, role="query", desc="LTR review embedding cache"
+                unique_reviews, role="query"
             )
             icls = self._biencoder_cache.get_many(
-                unique_items, role="item", desc="LTR item embedding cache"
+                unique_items, role="item"
             )
         qvec = nn.functional.normalize(self.projection(qcls), p=2, dim=-1)
         ivec = nn.functional.normalize(self.projection(icls), p=2, dim=-1)
