@@ -153,6 +153,7 @@ class LTRModel(nn.Module):
         model_name=BASE_MODEL_NAME,
         max_length=256,
         projection_dim=128,
+        aggregation_top_n=1,
     ):
         super().__init__()
         if architecture not in ARCHITECTURES:
@@ -162,6 +163,9 @@ class LTRModel(nn.Module):
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.encoder = AutoModel.from_pretrained(model_name)
         self.hidden = self.encoder.config.hidden_size
+        if not 1 <= aggregation_top_n <= 5:
+            raise ValueError(f"aggregation_top_n must be between 1 and 5, got {aggregation_top_n}")
+        self.aggregation_top_n = aggregation_top_n
         self.projection_dim = int(projection_dim)
         if self.projection_dim <= 0:
             raise ValueError("projection_dim must be positive")
@@ -188,8 +192,8 @@ class LTRModel(nn.Module):
         content_mask = tokens["attention_mask"].bool() & ~special_mask.bool()
         return output.last_hidden_state[:, 0, :], output.last_hidden_state, content_mask
 
-    def score_pairs(self, query_review_groups, item_texts):
-        """Average five CLS-based review-item similarities, encoding unique texts once."""
+    def score_pairs(self, query_review_groups, item_texts, aggregation_top_n=None):
+        """Score each pair by the mean of its top-N CLS review similarities."""
         if len(query_review_groups) != len(item_texts):
             raise ValueError("query_review_groups and item_texts must have equal lengths")
         if any(len(reviews) != 5 for reviews in query_review_groups):
@@ -215,14 +219,18 @@ class LTRModel(nn.Module):
             len(item_texts), 5, -1
         )
         selected_items = ivec.index_select(0, item_indices)
-        return (selected_queries * selected_items.unsqueeze(1)).sum(-1).mean(dim=1)
+        review_scores = (selected_queries * selected_items.unsqueeze(1)).sum(-1)
+        top_n = self.aggregation_top_n if aggregation_top_n is None else aggregation_top_n
+        if not 1 <= top_n <= 5:
+            raise ValueError(f"aggregation_top_n must be between 1 and 5, got {top_n}")
+        return torch.topk(review_scores, k=top_n, dim=1).values.mean(dim=1)
 
     @torch.no_grad()
     def _score_biencoder_candidate_groups(
         self, query_review_groups, candidate_texts, batch_size=256, desc=None,
-        use_cache=True, cache_dir="cache/biencoder",
+        use_cache=True, cache_dir="cache/biencoder", aggregation_top_n=None,
     ):
-        """Score candidates by averaging five independent review similarities."""
+        """Score candidates by each item's top-N review similarity mean."""
         self.eval()
         if len(query_review_groups) != len(candidate_texts):
             raise ValueError("query_review_groups and candidate_texts must have equal lengths")
@@ -281,23 +289,28 @@ class LTRModel(nn.Module):
                 dtype=torch.long, device=DEVICE,
             )
             candidate_vectors = item_vectors.index_select(0, indices)
+            review_scores = candidate_vectors @ review_vectors.T
+            top_n = self.aggregation_top_n if aggregation_top_n is None else aggregation_top_n
+            if not 1 <= top_n <= 5:
+                raise ValueError(f"aggregation_top_n must be between 1 and 5, got {top_n}")
             results.append(
-                (candidate_vectors @ review_vectors.T).mean(dim=1).float().cpu().tolist()
+                torch.topk(review_scores, k=top_n, dim=1).values.mean(dim=1).float().cpu().tolist()
             )
         return results
 
     @torch.no_grad()
     def score_candidate_groups(
         self, query_review_groups, candidate_texts, batch_size=64, desc=None,
-        use_cache=True, cache_dir="cache",
+        use_cache=True, cache_dir="cache", aggregation_top_n=None,
     ):
-        """Score groups using cached CLS vectors for each individual review."""
+        """Score groups using cached CLS vectors and top-N review aggregation."""
         if len(query_review_groups) != len(candidate_texts):
             raise ValueError("query_review_groups and candidate_texts must have equal lengths")
         self.eval()
         return self._score_biencoder_candidate_groups(
             query_review_groups, candidate_texts, batch_size=batch_size, desc=desc,
             use_cache=use_cache, cache_dir=str(Path(cache_dir) / "biencoder"),
+            aggregation_top_n=aggregation_top_n,
         )
 
     @torch.no_grad()
@@ -384,6 +397,7 @@ def train_ltr(
     seed=42,
     hard_negative_candidates=None,
     projection_dim=128,
+    aggregation_top_n=1,
 ):
     if architecture != "biencoder":
         raise ValueError(f"Only 'biencoder' is currently supported, got: {architecture!r}")
@@ -398,6 +412,7 @@ def train_ltr(
         model_name=model_name,
         max_length=max_length,
         projection_dim=projection_dim,
+        aggregation_top_n=aggregation_top_n,
     ).to(DEVICE)
     # Freeze the pretrained Transformer and train only the Bi-Encoder projection head.
     model.encoder.requires_grad_(False)
