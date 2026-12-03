@@ -171,6 +171,7 @@ class PretrainedCrossEncoder:
         self.batch_size = int(batch_size)
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.model = AutoModelForSequenceClassification.from_pretrained(model_name).to(DEVICE).eval()
+        self.length_diagnostics = None
 
     @torch.no_grad()
     def rerank(self, queries, candidate_map, catalog_by_id, top_k=10):
@@ -185,6 +186,22 @@ class PretrainedCrossEncoder:
             pairs = [(qtext, get_item_text(catalog_by_id[item_id]))
                      for item_id in candidates if item_id in catalog_by_id]
             valid_ids = [item_id for item_id in candidates if item_id in catalog_by_id]
+            if self.length_diagnostics is None and pairs:
+                sample_pairs = pairs[:min(100, len(pairs))]
+                raw = self.tokenizer(
+                    [x[0] for x in sample_pairs], [x[1] for x in sample_pairs],
+                    truncation=False, padding=False,
+                )
+                lengths = [len(ids) for ids in raw["input_ids"]]
+                self.length_diagnostics = {
+                    "sampled_pairs": len(lengths),
+                    "max_untruncated_tokens": max(lengths),
+                    "mean_untruncated_tokens": round(float(np.mean(lengths)), 1),
+                    "pairs_over_max_length": sum(n > self.max_length for n in lengths),
+                    "max_length": self.max_length,
+                    "truncation_side": self.tokenizer.truncation_side,
+                }
+                print("Cross-Encoder input-length check:", self.length_diagnostics)
             logits_all = []
             for start in range(0, len(pairs), self.batch_size):
                 batch_pairs = pairs[start:start+self.batch_size]
@@ -275,9 +292,14 @@ def run_hybrid_crossencoder_experiment(
         "hybrid_lost_gold_queries_vs_bm25": len(bm25_hit-hybrid_hit),
         "bm25_ce_top10_gold_queries": len(bm25_ce_hit),
         "hybrid_ce_top10_gold_queries": len(hybrid_ce_hit),
+        "bm25_ce_top10_new_gold_queries": len(bm25_ce_hit-bm25_pre_top10_hit),
+        "bm25_ce_top10_lost_gold_queries": len(bm25_pre_top10_hit-bm25_ce_hit),
+        "hybrid_ce_top10_new_gold_queries": len(hybrid_ce_hit-hybrid_pre_top10_hit),
+        "hybrid_ce_top10_lost_gold_queries": len(hybrid_pre_top10_hit-hybrid_ce_hit),
         "bm25_top50_gold_queries": len(bm25_hit),
         "hybrid_top50_gold_queries": len(hybrid_hit),
     }
+    metrics["cross_encoder_input_length_diagnostics"] = cross_encoder.length_diagnostics
     metrics["timings_sec"] = timings
     metrics["settings"] = {
         "dense_model_key": dense_model_key, "dense_model": DENSE_MODELS[dense_model_key]["name"],
