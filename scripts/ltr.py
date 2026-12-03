@@ -12,7 +12,6 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import Dataset
 from transformers import AutoTokenizer, AutoModel
 from tqdm.auto import tqdm
 
@@ -345,17 +344,6 @@ class LTRModel(nn.Module):
             batch_scores = self.score_pairs(query_batch, chunk)
             scores.extend(batch_scores.float().cpu().tolist())
         return scores
-
-
-class _LTRDataset(Dataset):
-    def __init__(self, examples):
-        self.examples = examples
-
-    def __len__(self):
-        return len(self.examples)
-
-    def __getitem__(self, index):
-        return self.examples[index]
 
 
 def _sample_examples(train_queries, catalog, negatives=4, seed=42, hard_negative_candidates=None):
