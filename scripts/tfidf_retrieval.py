@@ -12,6 +12,10 @@ from .experiment.runner import ExperimentRun
 class TFIDFRetriever:
     def __init__(self, catalog, catalog_ids, max_features=None, ngram_range=(1, 2)):
         self.ids = list(catalog_ids)
+        if len(catalog) != len(self.ids):
+            raise ValueError("catalog and catalog_ids must have equal lengths")
+        if len(set(self.ids)) != len(self.ids):
+            raise ValueError("catalog_ids must be unique")
         texts = [get_item_text(item) for item in catalog]
         self.vectorizer = TfidfVectorizer(
             max_features=max_features, ngram_range=ngram_range
@@ -20,6 +24,8 @@ class TFIDFRetriever:
 
     def retrieve_with_scores(self, queries, top_k=10):
         """Average the five independent review-to-item TF-IDF cosine scores."""
+        if top_k < 1 or top_k > len(self.ids):
+            raise ValueError(f"top_k must be between 1 and {len(self.ids)}, got {top_k}")
         review_texts = [
             review for query in queries for review in get_query_reviews(query)
         ]
