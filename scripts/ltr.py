@@ -1,6 +1,6 @@
 """Learning-to-rank models with frozen pretrained encoders and trainable heads.
 
-The pretrained Transformer is frozen; a shared projection head is trained
+The pretrained Transformer is frozen; a single linear projection head is trained
 for Bi-Encoder ranking.
 """
 import random
@@ -153,9 +153,6 @@ class LTRModel(nn.Module):
         model_name=BASE_MODEL_NAME,
         max_length=256,
         projection_dim=128,
-        head_hidden_dim=128,
-        head_dropout=0.1,
-        head_activation="gelu",
     ):
         super().__init__()
         if architecture not in ARCHITECTURES:
@@ -166,33 +163,12 @@ class LTRModel(nn.Module):
         self.encoder = AutoModel.from_pretrained(model_name)
         self.hidden = self.encoder.config.hidden_size
         self.projection_dim = int(projection_dim)
-        self.head_hidden_dim = int(head_hidden_dim)
-        self.head_dropout = float(head_dropout)
-        self.head_activation = str(head_activation).lower()
-        if self.projection_dim <= 0 or self.head_hidden_dim <= 0:
-            raise ValueError("projection_dim and head_hidden_dim must be positive")
-        if not 0.0 <= self.head_dropout < 1.0:
-            raise ValueError("head_dropout must be in [0, 1)")
-        activations = {
-            "gelu": nn.GELU,
-            "relu": nn.ReLU,
-            "silu": nn.SiLU,
-        }
-        if self.head_activation not in activations:
-            raise ValueError(
-                f"Unsupported head_activation: {head_activation!r}; "
-                f"choose from {', '.join(activations)}"
-            )
-        activation = activations[self.head_activation]
+        if self.projection_dim <= 0:
+            raise ValueError("projection_dim must be positive")
 
-        # Freeze the pretrained Transformer; train only the Bi-Encoder projection MLP.
+        # Freeze the pretrained Transformer; train only a single linear projection.
         self.encoder.requires_grad_(False)
-        self.projection = nn.Sequential(
-            nn.Linear(self.hidden, self.head_hidden_dim),
-            activation(),
-            nn.Dropout(self.head_dropout),
-            nn.Linear(self.head_hidden_dim, self.projection_dim),
-        )
+        self.projection = nn.Linear(self.hidden, self.projection_dim)
         self._biencoder_cache = None
 
     def _encode(self, texts):
@@ -296,7 +272,7 @@ class LTRModel(nn.Module):
         self, query_texts, candidate_texts, batch_size=64, desc=None,
         use_cache=True, cache_dir="cache",
     ):
-        """Score query-candidate groups using cached CLS vectors and a shared projection head."""
+        """Score query-candidate groups using cached CLS vectors and a single linear projection head."""
         if len(query_texts) != len(candidate_texts):
             raise ValueError("query_texts and candidate_texts must have equal lengths")
         self.eval()
@@ -389,9 +365,6 @@ def train_ltr(
     seed=42,
     hard_negative_candidates=None,
     projection_dim=128,
-    head_hidden_dim=128,
-    head_dropout=0.1,
-    head_activation="gelu",
 ):
     if architecture != "biencoder":
         raise ValueError(f"Only 'biencoder' is currently supported, got: {architecture!r}")
@@ -406,9 +379,6 @@ def train_ltr(
         model_name=model_name,
         max_length=max_length,
         projection_dim=projection_dim,
-        head_hidden_dim=head_hidden_dim,
-        head_dropout=head_dropout,
-        head_activation=head_activation,
     ).to(DEVICE)
     # Freeze the pretrained Transformer and train only the Bi-Encoder projection head.
     model.encoder.requires_grad_(False)
