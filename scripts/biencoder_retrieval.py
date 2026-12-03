@@ -19,6 +19,12 @@ from .text_utils import get_item_text, get_query_reviews
 DEFAULT_BIENCODER_MODELS = {
     "msmarco_minilm_l6_cos_v5":
         "sentence-transformers/msmarco-MiniLM-L6-cos-v5",
+    "contriever_msmarco": "facebook/contriever-msmarco",
+}
+
+DEFAULT_BIENCODER_POOLING = {
+    "msmarco_minilm_l6_cos_v5": "cls",
+    "contriever_msmarco": "mean",
 }
 
 
@@ -34,6 +40,7 @@ class BiEncoderRetriever:
         batch_size=EMBEDDING_BATCH_SIZE,
         chunk_size=RETRIEVAL_CHUNK_SIZE,
         aggregation_top_n=1,
+        pooling="cls",
         use_cache=True,
         cache_dir="cache/biencoder",
     ):
@@ -51,6 +58,9 @@ class BiEncoderRetriever:
                 f"aggregation_top_n must be between 1 and 5, got {aggregation_top_n}"
             )
         self.aggregation_top_n = aggregation_top_n
+        if pooling not in ("cls", "mean"):
+            raise ValueError(f"pooling must be 'cls' or 'mean', got {pooling}")
+        self.pooling = pooling
         self.model_name = model_name
         self.max_seq_length = max_seq_length
         self.use_cache = use_cache
@@ -112,9 +122,14 @@ class BiEncoderRetriever:
                 return_tensors="pt",
             )
             tokens = {key: value.to(self.device) for key, value in tokens.items()}
-            cls = self.encoder(**tokens).last_hidden_state[:, 0, :]
-            cls = torch.nn.functional.normalize(cls, p=2, dim=-1)
-            chunks.append(cls)
+            hidden = self.encoder(**tokens).last_hidden_state
+            if self.pooling == "cls":
+                embeddings = hidden[:, 0, :]
+            else:
+                mask = tokens["attention_mask"].unsqueeze(-1).to(hidden.dtype)
+                embeddings = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1.0)
+            embeddings = torch.nn.functional.normalize(embeddings, p=2, dim=-1)
+            chunks.append(embeddings)
         if not chunks:
             return torch.empty((0, self.encoder.config.hidden_size), device=self.device)
         return torch.cat(chunks, dim=0)
@@ -144,8 +159,8 @@ class BiEncoderRetriever:
             "num_items": len(item_texts),
             "catalog_ids": [str(item_id) for item_id in self.ids],
             "normalization": "l2",
-            "pooling": "cls",
-            "embedding_version": "cls_only_v1",
+            "pooling": self.pooling,
+            "embedding_version": f"{self.pooling}_only_v2",
             "text_builder": "get_item_text_v1",
         }
         digest.update(json.dumps(settings, sort_keys=True).encode("utf-8"))
@@ -177,9 +192,9 @@ class BiEncoderRetriever:
                 return False
             if metadata.get("normalization") != "l2":
                 return False
-            if metadata.get("pooling") != "cls":
+            if metadata.get("pooling") != self.pooling:
                 return False
-            if metadata.get("embedding_version") != "cls_only_v1":
+            if metadata.get("embedding_version") != f"{self.pooling}_only_v2":
                 return False
 
             embeddings = np.load(self.cache_path, mmap_mode="r")
@@ -227,8 +242,8 @@ class BiEncoderRetriever:
             "embedding_dim": int(embeddings.shape[1]),
             "dtype": "float16",
             "normalization": "l2",
-            "pooling": "cls",
-            "embedding_version": "cls_only_v1",
+            "pooling": self.pooling,
+            "embedding_version": f"{self.pooling}_only_v2",
         }
 
         with temp_metadata.open("w", encoding="utf-8") as file:
@@ -288,6 +303,7 @@ def run_biencoder_experiment(
     batch_size=EMBEDDING_BATCH_SIZE,
     chunk_size=RETRIEVAL_CHUNK_SIZE,
     aggregation_top_n=1,
+    pooling="cls",
     use_cache=True,
     cache_dir="cache/biencoder",
 ):
@@ -302,6 +318,7 @@ def run_biencoder_experiment(
         "query_aggregation": "top_n_review_mean_similarity",
         "aggregation_top_n": aggregation_top_n,
         "model_name": model_name,
+        "pooling": pooling,
         "max_seq_length": max_seq_length,
         "embedding_batch_size": batch_size,
         "retrieval_chunk_size": chunk_size,
@@ -325,6 +342,7 @@ def run_biencoder_experiment(
             batch_size=batch_size,
             chunk_size=chunk_size,
             aggregation_top_n=aggregation_top_n,
+            pooling=pooling,
             use_cache=use_cache,
             cache_dir=cache_dir,
         )
