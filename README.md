@@ -30,7 +30,7 @@ BM25는 두 리뷰 집계 방식을 지원합니다.
 |---|---|---|
 | TF-IDF | 전체 catalog lexical retrieval | 없음 |
 | BM25 | 전체 catalog lexical retrieval | 없음 |
-| Zero-shot Bi-Encoder | CLS embedding 기반 전체 catalog retrieval | 없음 |
+| Zero-shot Bi-Encoder | 모델별 CLS 또는 attention-mask mean embedding 기반 전체 catalog retrieval | 없음 |
 | Fine-tuned Bi-Encoder | BM25 Top-50 후보 재정렬 | Pointwise / Pairwise / Listwise |
 
 Fine-tuned Bi-Encoder는 BM25 train/validation 후보군을 사용합니다. 후보군 생성 셀에서 BM25 index를 재사용하므로 별도의 index build를 반복하지 않습니다.
@@ -48,7 +48,7 @@ Fine-tuned Bi-Encoder는 BM25 train/validation 후보군을 사용합니다. 후
 
 - `cache/biencoder/`: zero-shot Bi-Encoder catalog vectors (pooling mode별 cache 분리)와 fine-tuned Bi-Encoder의 고정된 encoder CLS vectors. Head-only 학습은 frozen encoder cache를 학습 중에도 재사용하고, full fine-tuning은 학습 중 cache를 우회한 뒤 학습 완료 모델의 inference cache를 생성합니다.
 
-Catalog cache는 작은 batch 단위로 생성해 GPU 메모리에 전체 catalog token vectors를 한꺼번에 올리지 않습니다. Fine-tuning 중에는 encoder/projection 가중치가 바뀌므로 stale item embedding cache를 사용하지 않습니다. 학습이 끝난 뒤 고정된 가중치로 inference cache를 생성합니다.
+Catalog cache는 작은 batch 단위로 생성해 GPU 메모리에 전체 catalog embedding을 한꺼번에 올리지 않습니다. Fine-tuning 중에는 encoder/projection 가중치가 바뀌므로 stale item embedding cache를 사용하지 않습니다. 학습이 끝난 뒤 고정된 가중치로 inference cache를 생성합니다.
 
 ## Experiment tracking
 
