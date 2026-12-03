@@ -13,7 +13,7 @@ from tqdm.auto import tqdm
 from .config import DEVICE, EMBEDDING_BATCH_SIZE, RETRIEVAL_CHUNK_SIZE, TOP_K
 from .evaluation import evaluate_recall
 from .experiment.runner import ExperimentRun
-from .text_utils import get_item_text, get_query_text
+from .text_utils import get_item_text, get_query_reviews
 
 
 DEFAULT_BIENCODER_MODELS = {
@@ -209,47 +209,41 @@ class BiEncoderRetriever:
 
     @torch.no_grad()
     def retrieve(self, queries, top_k=TOP_K, return_scores=False):
-        """Retrieve top-k items from the entire catalog."""
+        """Encode five reviews independently and average their item similarities."""
         if top_k > len(self.ids):
             raise ValueError(f"top_k={top_k} exceeds catalog size={len(self.ids)}")
-
-        query_texts = [get_query_text(query) for query in queries]
-        query_embeddings = self.model.encode(
-            query_texts,
-            batch_size=self.batch_size,
-            show_progress_bar=True,
-            convert_to_tensor=True,
-            normalize_embeddings=True,
-            convert_to_numpy=False,
-        )
-
-        predictions = {}
-        scores_by_query = {}
-
+        predictions, scores_by_query = {}, {}
         for start in tqdm(
             range(0, len(queries), self.chunk_size),
             desc="Full-catalog Bi-Encoder retrieval",
             unit="query batch",
         ):
-            end = min(start + self.chunk_size, len(queries))
-            similarities = query_embeddings[start:end] @ self.item_embeddings.T
+            batch = queries[start:start + self.chunk_size]
+            review_texts = [
+                review for query in batch for review in get_query_reviews(query)
+            ]
+            review_embeddings = self.model.encode(
+                review_texts,
+                batch_size=self.batch_size,
+                show_progress_bar=False,
+                convert_to_tensor=True,
+                normalize_embeddings=True,
+                convert_to_numpy=False,
+            ).view(len(batch), 5, -1)
+            similarities = torch.einsum(
+                "qrd,nd->qrn", review_embeddings, self.item_embeddings
+            ).mean(dim=1)
             top_scores, top_indices = torch.topk(similarities, k=top_k, dim=1)
-
-            top_indices = top_indices.cpu().tolist()
-            top_scores = top_scores.float().cpu().tolist()
-
-            for offset, (indices, scores) in enumerate(
-                zip(top_indices, top_scores)
-            ):
-                query_id = queries[start + offset]["query_id"]
-                predictions[query_id] = [
-                    self.ids[index] for index in indices
-                ]
+            for offset, (indices, scores) in enumerate(zip(
+                top_indices.cpu().tolist(), top_scores.float().cpu().tolist()
+            )):
+                query_id = batch[offset]["query_id"]
+                predictions[query_id] = [self.ids[index] for index in indices]
                 scores_by_query[query_id] = scores
-
         if return_scores:
             return predictions, scores_by_query
         return predictions
+
 
 
 def run_biencoder_experiment(
@@ -274,6 +268,7 @@ def run_biencoder_experiment(
         "architecture": "biencoder",
         "training_method": "none",
         "candidate_generation": "full_catalog",
+        "query_aggregation": "five_review_mean_similarity",
         "model_name": model_name,
         "max_seq_length": max_seq_length,
         "embedding_batch_size": batch_size,
