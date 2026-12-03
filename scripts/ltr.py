@@ -57,7 +57,7 @@ class BiEncoderEmbeddingCache:
         digest.update(str(self.model.tokenizer.name_or_path).encode("utf-8"))
         digest.update(str(self.model.max_length).encode("utf-8"))
         digest.update(str(self.model.hidden).encode("utf-8"))
-        digest.update(b"biencoder_frozen_encoder_cls_fp16_five_review_v2")
+        digest.update(b"biencoder_frozen_encoder_cls_only_fp16_five_review_v3")
         for name, tensor in sorted(self.model.encoder.state_dict().items()):
             digest.update(name.encode("utf-8"))
             raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy()
@@ -189,20 +189,33 @@ class LTRModel(nn.Module):
         return output.last_hidden_state[:, 0, :], output.last_hidden_state, content_mask
 
     def score_pairs(self, query_review_groups, item_texts):
-        """Average five independent review-to-item cosine similarities."""
+        """Average five CLS-based review-item similarities, encoding unique texts once."""
         if len(query_review_groups) != len(item_texts):
             raise ValueError("query_review_groups and item_texts must have equal lengths")
-        flat_reviews, repeated_items = [], []
-        for reviews, item_text in zip(query_review_groups, item_texts):
-            if len(reviews) != 5:
-                raise ValueError("Each query must contain exactly five reviews")
-            flat_reviews.extend(reviews)
-            repeated_items.extend([item_text] * 5)
-        qcls, _, _ = self._encode(flat_reviews)
-        icls, _, _ = self._encode(repeated_items)
+        if any(len(reviews) != 5 for reviews in query_review_groups):
+            raise ValueError("Each query must contain exactly five reviews")
+        unique_reviews = list(dict.fromkeys(
+            review for reviews in query_review_groups for review in reviews
+        ))
+        unique_items = list(dict.fromkeys(item_texts))
+        review_to_index = {text: i for i, text in enumerate(unique_reviews)}
+        item_to_index = {text: i for i, text in enumerate(unique_items)}
+        qcls, _, _ = self._encode(unique_reviews)
+        icls, _, _ = self._encode(unique_items)
         qvec = nn.functional.normalize(self.projection(qcls), p=2, dim=-1)
         ivec = nn.functional.normalize(self.projection(icls), p=2, dim=-1)
-        return (qvec * ivec).sum(-1).view(len(item_texts), 5).mean(dim=1)
+        query_indices = torch.tensor(
+            [[review_to_index[text] for text in reviews] for reviews in query_review_groups],
+            dtype=torch.long, device=DEVICE,
+        )
+        item_indices = torch.tensor(
+            [item_to_index[text] for text in item_texts], dtype=torch.long, device=DEVICE
+        )
+        selected_queries = qvec.index_select(0, query_indices.reshape(-1)).view(
+            len(item_texts), 5, -1
+        )
+        selected_items = ivec.index_select(0, item_indices)
+        return (selected_queries * selected_items.unsqueeze(1)).sum(-1).mean(dim=1)
 
     @torch.no_grad()
     def _score_biencoder_candidate_groups(
