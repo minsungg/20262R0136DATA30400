@@ -40,6 +40,8 @@ class BiEncoderRetriever:
     ):
         if len(catalog) != len(catalog_ids):
             raise ValueError("catalog and catalog_ids must have equal lengths")
+        if len(set(catalog_ids)) != len(catalog_ids):
+            raise ValueError("catalog_ids must be unique")
 
         self.device = str(DEVICE)
         self.ids = list(catalog_ids)
@@ -237,8 +239,8 @@ class BiEncoderRetriever:
     @torch.no_grad()
     def retrieve(self, queries, top_k=TOP_K, return_scores=False):
         """Encode five reviews independently and average their item similarities."""
-        if top_k > len(self.ids):
-            raise ValueError(f"top_k={top_k} exceeds catalog size={len(self.ids)}")
+        if top_k < 1 or top_k > len(self.ids):
+            raise ValueError(f"top_k must be between 1 and {len(self.ids)}, got {top_k}")
         predictions, scores_by_query = {}, {}
         for start in tqdm(
             range(0, len(queries), self.chunk_size),
