@@ -106,8 +106,9 @@ class BiEncoderRetriever:
                 self._save_cache(fingerprint)
 
     @torch.no_grad()
-    def _encode_texts(self, texts, show_progress=False, desc="CLS encoding"):
-        """Encode text using only the final hidden state of the CLS token."""
+    def _encode_texts(self, texts, show_progress=False, desc=None):
+        """Encode text using the configured CLS or attention-mask mean pooling."""
+        desc = desc or f"{self.pooling.upper()} encoding"
         chunks = []
         iterator = range(0, len(texts), self.batch_size)
         if show_progress:
