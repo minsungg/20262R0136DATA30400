@@ -224,9 +224,11 @@ def run_hybrid_crossencoder_experiment(
         catalog, catalog_ids, dense_model_key, max_length=dense_max_length,
         batch_size=dense_batch_size, cache_dir=cache_dir,
     )
+    timings["dense_model_and_cache_prepare_sec"] = time.perf_counter()-t0
     cache_info = dict(dense.cache_info)
+    t0 = time.perf_counter()
     dense_candidates, _ = dense.retrieve(queries, top_k=dense_k, chunk_size=dense_chunk_size)
-    timings["dense_cache_load_or_build_sec"] = time.perf_counter()-t0
+    timings["dense_cached_query_search_sec"] = time.perf_counter()-t0
     timings["dense_cache_encoding_sec"] = cache_info["encoding_time_sec"]
     timings["dense_cache_load_sec"] = cache_info["cache_load_time_sec"]
     t0 = time.perf_counter()
