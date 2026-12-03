@@ -1,7 +1,7 @@
 """Learning-to-rank models with frozen pretrained encoders and trainable heads.
 
-Encoder outputs are stable and can be cached; architecture-specific heads are
-trained for ranking. Late Interaction caches raw item token representations.
+The pretrained Transformer is frozen; a shared projection head is trained
+for Bi-Encoder ranking.
 """
 import random
 import time
@@ -20,124 +20,8 @@ from .config import DEVICE, BASE_MODEL_NAME
 from .text_utils import get_item_text, get_query_text
 
 
-ARCHITECTURES = ("biencoder", "crossencoder", "lateinteraction")
+ARCHITECTURES = ("biencoder",)
 OBJECTIVES = ("pointwise", "pairwise", "listwise")
-
-
-class LateInteractionItemCache:
-    """Persistent cache for normalized item token embeddings.
-
-    The cache is scoped to the exact trained encoder weights and max sequence
-    length. Query token embeddings are always computed at inference time.
-    """
-
-    def __init__(self, model, cache_dir="cache/lateinteraction"):
-        self.model = model
-        self.cache_dir = Path(cache_dir)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.fingerprint = self._model_fingerprint()
-        self.db_path = self.cache_dir / f"{self.fingerprint}.sqlite"
-        self.connection = sqlite3.connect(str(self.db_path))
-        self.connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS item_embeddings (
-                text_hash TEXT PRIMARY KEY,
-                token_count INTEGER NOT NULL,
-                hidden_size INTEGER NOT NULL,
-                embedding BLOB NOT NULL
-            )
-            """
-        )
-        self.connection.commit()
-
-    def _model_fingerprint(self):
-        digest = hashlib.sha256()
-        digest.update(str(self.model.tokenizer.name_or_path).encode("utf-8"))
-        digest.update(str(self.model.max_length).encode("utf-8"))
-        digest.update(b"raw_encoder_token_states_v2")
-
-        # Hash encoder weights, not the unused ranking head.
-        for name, tensor in sorted(self.model.encoder.state_dict().items()):
-            digest.update(name.encode("utf-8"))
-            raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy()
-            digest.update(raw.tobytes())
-
-        return digest.hexdigest()[:24]
-
-    @staticmethod
-    def _text_hash(text):
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-    @torch.no_grad()
-    def get_many(self, item_texts, batch_size=32):
-        """Return normalized content-token vectors aligned with item_texts."""
-        hashes = [self._text_hash(text) for text in item_texts]
-        found = {}
-
-        for text_hash in set(hashes):
-            row = self.connection.execute(
-                "SELECT token_count, hidden_size, embedding "
-                "FROM item_embeddings WHERE text_hash = ?",
-                (text_hash,),
-            ).fetchone()
-            if row is not None:
-                token_count, hidden_size, blob = row
-                array = np.frombuffer(blob, dtype=np.float16).reshape(
-                    token_count, hidden_size
-                ).copy()
-                found[text_hash] = torch.from_numpy(array).to(
-                    device=DEVICE, dtype=torch.float32
-                )
-
-        missing_by_hash = {}
-        for text, text_hash in zip(item_texts, hashes):
-            if text_hash not in found:
-                missing_by_hash.setdefault(text_hash, text)
-
-        missing = list(missing_by_hash.items())
-        if missing:
-            print(
-                f"Late Interaction cache: encoding {len(missing)} "
-                f"new item(s); {len(found)} already cached."
-            )
-
-        for start in range(0, len(missing), batch_size):
-            batch = missing[start : start + batch_size]
-            batch_texts = [text for _, text in batch]
-
-            _, token_states, content_mask = self.model._encode(batch_texts)
-            for offset, (text_hash, _) in enumerate(batch):
-                vectors = token_states[offset][content_mask[offset]]
-                vectors_cpu = vectors.detach().to(
-                    device="cpu", dtype=torch.float16
-                ).contiguous()
-
-                array = vectors_cpu.numpy()
-                self.connection.execute(
-                    """
-                    INSERT OR REPLACE INTO item_embeddings
-                    (text_hash, token_count, hidden_size, embedding)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (
-                        text_hash,
-                        int(array.shape[0]),
-                        int(array.shape[1]),
-                        sqlite3.Binary(array.tobytes()),
-                    ),
-                )
-                found[text_hash] = vectors_cpu.to(
-                    device=DEVICE, dtype=torch.float32
-                )
-
-            self.connection.commit()
-
-        return [found[text_hash] for text_hash in hashes]
-
-    def close(self):
-        if self.connection is not None:
-            self.connection.close()
-            self.connection = None
 
 
 class BiEncoderEmbeddingCache:
@@ -301,25 +185,14 @@ class LTRModel(nn.Module):
             )
         activation = activations[self.head_activation]
 
-        # Freeze the pretrained Transformer; train only the architecture-specific MLP.
+        # Freeze the pretrained Transformer; train only the Bi-Encoder projection MLP.
         self.encoder.requires_grad_(False)
-        if architecture in ("biencoder", "lateinteraction"):
-            self.projection = nn.Sequential(
-                nn.Linear(self.hidden, self.head_hidden_dim),
-                activation(),
-                nn.Dropout(self.head_dropout),
-                nn.Linear(self.head_hidden_dim, self.projection_dim),
-            )
-            self.head = None
-        else:
-            self.projection = None
-            self.head = nn.Sequential(
-                nn.Linear(self.hidden, self.head_hidden_dim),
-                activation(),
-                nn.Dropout(self.head_dropout),
-                nn.Linear(self.head_hidden_dim, 1),
-            )
-        self._lateinteraction_cache = None
+        self.projection = nn.Sequential(
+            nn.Linear(self.hidden, self.head_hidden_dim),
+            activation(),
+            nn.Dropout(self.head_dropout),
+            nn.Linear(self.head_hidden_dim, self.projection_dim),
+        )
         self._biencoder_cache = None
 
     def _encode(self, texts):
@@ -333,7 +206,7 @@ class LTRModel(nn.Module):
         )
         special_mask = tokens.pop("special_tokens_mask").to(DEVICE)
         tokens = {key: value.to(DEVICE) for key, value in tokens.items()}
-        # All architectures use fixed encoder representations.
+        # Use fixed pretrained encoder representations.
         with torch.no_grad():
             output = self.encoder(**tokens)
         content_mask = tokens["attention_mask"].bool() & ~special_mask.bool()
@@ -342,175 +215,14 @@ class LTRModel(nn.Module):
     def score_pairs(self, query_texts, item_texts):
         if len(query_texts) != len(item_texts):
             raise ValueError("query_texts and item_texts must have the same length")
-
-        if self.architecture == "crossencoder":
-            tokens = self.tokenizer(
-                query_texts,
-                item_texts,
-                padding=True,
-                truncation=True,
-                max_length=self.max_length,
-                return_tensors="pt",
-            )
-            tokens = {key: value.to(DEVICE) for key, value in tokens.items()}
-            with torch.no_grad():
-                cls = self.encoder(**tokens).last_hidden_state[:, 0, :]
-            return self.head(cls).squeeze(-1)
-
-        qcls, qtokens, qmask = self._encode(query_texts)
-        icls, itokens, imask = self._encode(item_texts)
-
-        if self.architecture == "biencoder":
-            qvec = self.projection(qcls)
-            ivec = self.projection(icls)
-            return (
-                nn.functional.normalize(qvec, dim=-1)
-                * nn.functional.normalize(ivec, dim=-1)
-            ).sum(-1)
-
-        # ColBERT-style MaxSim with a trainable shared token projection.
-        # Special tokens and padding are excluded.
-        qvectors = nn.functional.normalize(self.projection(qtokens), dim=-1)
-        ivectors = nn.functional.normalize(self.projection(itokens), dim=-1)
-        similarity = torch.einsum("bqh,bth->bqt", qvectors, ivectors)
-        similarity = similarity.masked_fill(~imask.unsqueeze(1), -1e4)
-        max_similarity = similarity.max(dim=-1).values
-        max_similarity = max_similarity.masked_fill(~qmask, 0.0)
-        return max_similarity.sum(dim=-1) / qmask.sum(dim=-1).clamp(min=1)
-
-    @torch.no_grad()
-    def _score_lateinteraction_candidate_groups(
-        self, query_texts, candidate_texts, batch_size=64, desc=None,
-        cache_dir="cache/lateinteraction",
-    ):
-        """Score candidate groups while encoding each query only once.
-
-        Query token states are computed once per query batch. Item token states
-        are loaded from the persistent cache, and MaxSim is evaluated in
-        bounded pair batches to limit device memory use.
-        """
-        self.eval()
-        if self._lateinteraction_cache is None:
-            self._lateinteraction_cache = LateInteractionItemCache(
-                self, cache_dir=cache_dir
-            )
-
-        if len(query_texts) != len(candidate_texts):
-            raise ValueError("query_texts and candidate_texts must have equal lengths")
-
-        results = [[] for _ in query_texts]
-        query_batch_size = max(1, int(batch_size))
-        pair_batch_size = max(1, int(batch_size))
-
-        for group_start in tqdm(
-            range(0, len(query_texts), query_batch_size),
-            desc=desc or "Late Interaction scoring",
-            unit="query batch",
-            disable=desc is None,
-        ):
-            group_end = min(group_start + query_batch_size, len(query_texts))
-            batch_queries = query_texts[group_start:group_end]
-            batch_candidates = candidate_texts[group_start:group_end]
-
-            # Encode each distinct query once, even if duplicate query strings
-            # occur in the same batch.
-            unique_queries = list(dict.fromkeys(batch_queries))
-            query_to_index = {
-                text: index for index, text in enumerate(unique_queries)
-            }
-            _, query_states, query_mask = self._encode(unique_queries)
-            query_vectors = nn.functional.normalize(
-                self.projection(query_states), p=2, dim=-1
-            )
-
-            flat_items = []
-            pair_query_indices = []
-            group_offsets = []
-            cursor = 0
-            for query_text, items in zip(batch_queries, batch_candidates):
-                start_offset = cursor
-                flat_items.extend(items)
-                pair_query_indices.extend(
-                    [query_to_index[query_text]] * len(items)
-                )
-                cursor += len(items)
-                group_offsets.append((start_offset, cursor))
-
-            if not flat_items:
-                continue
-
-            # get_many deduplicates item texts internally and encodes only
-            # cache misses. It returns raw, unprojected Transformer token states.
-            item_vectors = self._lateinteraction_cache.get_many(
-                flat_items, batch_size=pair_batch_size
-            )
-
-            pair_scores = []
-            for pair_start in range(0, len(flat_items), pair_batch_size):
-                pair_end = min(pair_start + pair_batch_size, len(flat_items))
-                local_query_indices = torch.tensor(
-                    pair_query_indices[pair_start:pair_end],
-                    dtype=torch.long,
-                    device=DEVICE,
-                )
-                batch_query_vectors = query_vectors.index_select(
-                    0, local_query_indices
-                )
-                batch_query_mask = query_mask.index_select(
-                    0, local_query_indices
-                )
-
-                batch_item_vectors = [
-                    nn.functional.normalize(
-                        self.projection(vectors), p=2, dim=-1
-                    )
-                    for vectors in item_vectors[pair_start:pair_end]
-                ]
-                max_doc_len = max(
-                    1, max(vectors.shape[0] for vectors in batch_item_vectors)
-                )
-                batch_docs = torch.zeros(
-                    (
-                        len(batch_item_vectors),
-                        max_doc_len,
-                        self.projection_dim,
-                    ),
-                    dtype=batch_query_vectors.dtype,
-                    device=DEVICE,
-                )
-                doc_mask = torch.zeros(
-                    (len(batch_item_vectors), max_doc_len),
-                    dtype=torch.bool,
-                    device=DEVICE,
-                )
-
-                for index, vectors in enumerate(batch_item_vectors):
-                    length = vectors.shape[0]
-                    if length:
-                        batch_docs[index, :length] = vectors
-                        doc_mask[index, :length] = True
-
-                similarity = torch.einsum(
-                    "bqh,bth->bqt", batch_query_vectors, batch_docs
-                )
-                similarity = similarity.masked_fill(
-                    ~doc_mask.unsqueeze(1), -1e4
-                )
-                max_similarity = similarity.max(dim=-1).values
-                max_similarity = max_similarity.masked_fill(
-                    ~batch_query_mask, 0.0
-                )
-                scores = max_similarity.sum(dim=-1) / batch_query_mask.sum(
-                    dim=-1
-                ).clamp(min=1)
-                pair_scores.extend(scores.float().cpu().tolist())
-
-            for local_index, (start_offset, end_offset) in enumerate(group_offsets):
-                results[group_start + local_index] = pair_scores[
-                    start_offset:end_offset
-                ]
-
-        return results
+        qcls, _, _ = self._encode(query_texts)
+        icls, _, _ = self._encode(item_texts)
+        qvec = self.projection(qcls)
+        ivec = self.projection(icls)
+        return (
+            nn.functional.normalize(qvec, dim=-1)
+            * nn.functional.normalize(ivec, dim=-1)
+        ).sum(-1)
 
     @torch.no_grad()
     def _score_biencoder_candidate_groups(
@@ -584,43 +296,14 @@ class LTRModel(nn.Module):
         self, query_texts, candidate_texts, batch_size=64, desc=None,
         use_cache=True, cache_dir="cache",
     ):
-        """Score many query-candidate groups using globally batched pair inference.
-
-        Args:
-            query_texts: one query string per group.
-            candidate_texts: list of item-text lists, one per query.
-            batch_size: number of query-item pairs per forward pass.
-        Returns:
-            A list of score lists aligned with candidate_texts.
-        """
+        """Score query-candidate groups using cached CLS vectors and a shared projection head."""
         if len(query_texts) != len(candidate_texts):
             raise ValueError("query_texts and candidate_texts must have equal lengths")
         self.eval()
-        if self.architecture == "biencoder":
-            return self._score_biencoder_candidate_groups(
-                query_texts, candidate_texts, batch_size=batch_size, desc=desc,
-                use_cache=use_cache, cache_dir=str(Path(cache_dir) / "biencoder"),
-            )
-        if self.architecture == "lateinteraction" and use_cache:
-            return self._score_lateinteraction_candidate_groups(
-                query_texts, candidate_texts, batch_size=batch_size,
-                desc=desc, cache_dir=str(Path(cache_dir) / "lateinteraction"),
-            )
-        offsets, flat_queries, flat_items = [], [], []
-        cursor = 0
-        for query_text, items in zip(query_texts, candidate_texts):
-            offsets.append((cursor, cursor + len(items)))
-            cursor += len(items)
-            flat_queries.extend([query_text] * len(items))
-            flat_items.extend(items)
-
-        all_scores = []
-        for start in tqdm(range(0, len(flat_items), batch_size), desc=desc, unit="pair batch", disable=desc is None):
-            end = min(start + batch_size, len(flat_items))
-            scores = self.score_pairs(flat_queries[start:end], flat_items[start:end])
-            all_scores.extend(scores.float().cpu().tolist())
-
-        return [all_scores[start:end] for start, end in offsets]
+        return self._score_biencoder_candidate_groups(
+            query_texts, candidate_texts, batch_size=batch_size, desc=desc,
+            use_cache=use_cache, cache_dir=str(Path(cache_dir) / "biencoder"),
+        )
 
     @torch.no_grad()
     def score_candidates(self, query_text, item_texts, batch_size=32):
@@ -710,6 +393,8 @@ def train_ltr(
     head_dropout=0.1,
     head_activation="gelu",
 ):
+    if architecture != "biencoder":
+        raise ValueError(f"Only 'biencoder' is currently supported, got: {architecture!r}")
     if objective not in OBJECTIVES:
         raise ValueError(f"Unsupported objective: {objective}")
     examples = _sample_examples(train_queries, catalog, negatives, seed, hard_negative_candidates)
@@ -725,9 +410,7 @@ def train_ltr(
         head_dropout=head_dropout,
         head_activation=head_activation,
     ).to(DEVICE)
-    # Every architecture freezes the pretrained Transformer.
-    # Bi-Encoder / Late Interaction train projection heads; Cross-Encoder
-    # trains its scalar scoring head.
+    # Freeze the pretrained Transformer and train only the Bi-Encoder projection head.
     model.encoder.requires_grad_(False)
     trainable_parameters = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_parameters, lr=learning_rate)
@@ -737,7 +420,7 @@ def train_ltr(
         random.Random(seed + epoch).shuffle(examples)
         model.train()
         # model.train() recursively toggles submodules; restore eval on the
-        # frozen encoder so its dropout remains disabled for all architectures.
+        # frozen encoder so its dropout remains disabled.
         model.encoder.eval()
         batches = range(0, len(examples), batch_size)
         progress = tqdm(
