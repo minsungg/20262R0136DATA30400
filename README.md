@@ -10,7 +10,7 @@
 - `scripts/experiment/`: 실험별 설정·로그·metric·prediction 기록
 - `experiments/runs/`: 실행된 실험 결과
 
-노트북은 **Setup → TF-IDF → BM25 → Zero-shot Bi-Encoder → Shared BM25 candidates → Fine-tuned Bi-Encoder → Submission** 순서로 구성되어 있습니다.
+노트북은 **Setup → TF-IDF → BM25 → Zero-shot Bi-Encoder → Hybrid BM25 + Dense → Cross-Encoder → Shared BM25 candidates → Fine-tuned Bi-Encoder → Submission** 순서로 구성되어 있습니다.
 
 ## Query representation
 
@@ -31,6 +31,7 @@ BM25는 두 리뷰 집계 방식을 지원합니다.
 | TF-IDF | 전체 catalog lexical retrieval | 없음 |
 | BM25 | 전체 catalog lexical retrieval | 없음 |
 | Zero-shot Bi-Encoder | 모델별 CLS 또는 attention-mask mean embedding 기반 전체 catalog retrieval | 없음 |
+| Hybrid BM25 + Dense → Cross-Encoder | 독립적인 전체 catalog BM25/Dense 검색 → weighted reciprocal-rank fusion → Top-50 Cross-Encoder reranking | 없음 (사전학습 원본 체크포인트 사용) |
 | Fine-tuned Bi-Encoder | BM25 Top-50 후보 재정렬 | Pointwise / Pairwise / Listwise |
 
 Fine-tuned Bi-Encoder는 BM25 train/validation 후보군을 사용합니다. 후보군 생성 셀에서 BM25 index를 재사용하므로 별도의 index build를 반복하지 않습니다.
@@ -42,10 +43,22 @@ Fine-tuned Bi-Encoder는 BM25 train/validation 후보군을 사용합니다. 후
 - Encoder와 projection layer에는 별도의 learning rate를 설정할 수 있습니다.
 - Full Transformer fine-tuning은 GPU 메모리를 더 많이 사용합니다. OOM이 발생하면 batch size를 줄입니다.
 
+
+### Hybrid BM25 + Dense → Cross-Encoder
+
+- 기존 BM25 인덱스와 설정을 그대로 재사용하며, 별도 Dense 검색기가 전체 catalog를 독립적으로 검색합니다.
+- Dense 모델은 `facebook/contriever-msmarco` (attention-mask mean pooling, raw inner product) 또는 `sentence-transformers/msmarco-MiniLM-L12-cos-v5` (mean pooling + L2 normalization) 중 선택합니다.
+- Dense catalog embeddings are cached under `cache/hybrid_dense/`; cache files are local and excluded from Git.
+- BM25 Top-500과 Dense Top-500을 합친 뒤 `alpha / BM25_rank + (1-alpha) / dense_rank`로 결합하고, Hybrid Top-50만 사전학습 `cross-encoder/ms-marco-MiniLM-L6-v2`로 재정렬합니다.
+- Validation에서는 BM25 Top-50 → Cross-Encoder와 Hybrid Top-50 → 같은 Cross-Encoder를 함께 비교하고, 후보 Recall과 정답 유입/이탈 수, 단계별 시간을 출력합니다.
+- 기본값은 `alpha=0.2`, BM25/Dense 후보 각 500개, Cross-Encoder 후보 50개입니다. Dense 모델은 노트북의 `DENSE_MODEL_KEY`로 바꿀 수 있습니다.
+- 추가 fine-tuning과 ANN은 사용하지 않습니다. Cross-Encoder는 한 query당 다섯 리뷰를 구분자로 연결한 단일 입력과 상품 텍스트를 쌍으로 채점합니다.
+
 ## Embedding cache
 
 모든 cache는 로컬 `cache/` 아래에 저장되며 `.gitignore`에 포함되어 Git에 커밋되지 않습니다.
 
+- `cache/hybrid_dense/`: Hybrid pipeline의 모델별 전체 catalog dense vectors. Contriever와 MiniLM L12는 pooling/정규화 설정을 별도로 기록합니다.
 - `cache/biencoder/`: zero-shot Bi-Encoder catalog vectors (pooling mode별 cache 분리)와 fine-tuned Bi-Encoder의 고정된 encoder CLS vectors. Head-only 학습은 frozen encoder cache를 학습 중에도 재사용하고, full fine-tuning은 학습 중 cache를 우회한 뒤 학습 완료 모델의 inference cache를 생성합니다.
 
 Catalog cache는 작은 batch 단위로 생성해 GPU 메모리에 전체 catalog embedding을 한꺼번에 올리지 않습니다. Fine-tuning 중에는 encoder/projection 가중치가 바뀌므로 stale item embedding cache를 사용하지 않습니다. 학습이 끝난 뒤 고정된 가중치로 inference cache를 생성합니다.
