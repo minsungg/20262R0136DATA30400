@@ -17,7 +17,7 @@ from transformers import AutoTokenizer, AutoModel
 from tqdm.auto import tqdm
 
 from .config import DEVICE, BASE_MODEL_NAME
-from .text_utils import get_item_text, get_query_text
+from .text_utils import get_item_text, get_query_reviews
 
 
 ARCHITECTURES = ("biencoder",)
@@ -57,7 +57,7 @@ class BiEncoderEmbeddingCache:
         digest.update(str(self.model.tokenizer.name_or_path).encode("utf-8"))
         digest.update(str(self.model.max_length).encode("utf-8"))
         digest.update(str(self.model.hidden).encode("utf-8"))
-        digest.update(b"biencoder_frozen_encoder_cls_fp16_v1")
+        digest.update(b"biencoder_frozen_encoder_cls_fp16_five_review_v2")
         for name, tensor in sorted(self.model.encoder.state_dict().items()):
             digest.update(name.encode("utf-8"))
             raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy()
@@ -188,50 +188,53 @@ class LTRModel(nn.Module):
         content_mask = tokens["attention_mask"].bool() & ~special_mask.bool()
         return output.last_hidden_state[:, 0, :], output.last_hidden_state, content_mask
 
-    def score_pairs(self, query_texts, item_texts):
-        if len(query_texts) != len(item_texts):
-            raise ValueError("query_texts and item_texts must have the same length")
-        qcls, _, _ = self._encode(query_texts)
-        icls, _, _ = self._encode(item_texts)
-        qvec = self.projection(qcls)
-        ivec = self.projection(icls)
-        return (
-            nn.functional.normalize(qvec, dim=-1)
-            * nn.functional.normalize(ivec, dim=-1)
-        ).sum(-1)
+    def score_pairs(self, query_review_groups, item_texts):
+        """Average five independent review-to-item cosine similarities."""
+        if len(query_review_groups) != len(item_texts):
+            raise ValueError("query_review_groups and item_texts must have equal lengths")
+        flat_reviews, repeated_items = [], []
+        for reviews, item_text in zip(query_review_groups, item_texts):
+            if len(reviews) != 5:
+                raise ValueError("Each query must contain exactly five reviews")
+            flat_reviews.extend(reviews)
+            repeated_items.extend([item_text] * 5)
+        qcls, _, _ = self._encode(flat_reviews)
+        icls, _, _ = self._encode(repeated_items)
+        qvec = nn.functional.normalize(self.projection(qcls), p=2, dim=-1)
+        ivec = nn.functional.normalize(self.projection(icls), p=2, dim=-1)
+        return (qvec * ivec).sum(-1).view(len(item_texts), 5).mean(dim=1)
 
     @torch.no_grad()
     def _score_biencoder_candidate_groups(
-        self, query_texts, candidate_texts, batch_size=256, desc=None,
+        self, query_review_groups, candidate_texts, batch_size=256, desc=None,
         use_cache=True, cache_dir="cache/biencoder",
     ):
-        """Score groups with persistent query/item embedding caches."""
+        """Score candidates by averaging five independent review similarities."""
         self.eval()
-        if len(query_texts) != len(candidate_texts):
-            raise ValueError("query_texts and candidate_texts must have equal lengths")
-
+        if len(query_review_groups) != len(candidate_texts):
+            raise ValueError("query_review_groups and candidate_texts must have equal lengths")
+        if any(len(reviews) != 5 for reviews in query_review_groups):
+            raise ValueError("Each query must contain exactly five reviews")
         unique_items = list(dict.fromkeys(
             item for items in candidate_texts for item in items
         ))
-        item_to_index = {text: index for index, text in enumerate(unique_items)}
+        item_to_index = {item: index for index, item in enumerate(unique_items)}
+        flat_reviews = [review for group in query_review_groups for review in group]
 
         if use_cache:
             if self._biencoder_cache is None:
-                self._biencoder_cache = BiEncoderEmbeddingCache(
-                    self, cache_dir=cache_dir
-                )
+                self._biencoder_cache = BiEncoderEmbeddingCache(self, cache_dir=cache_dir)
             query_cls = self._biencoder_cache.get_many(
-                query_texts, role="query", batch_size=batch_size,
-                desc="BiEncoder query cache",
+                flat_reviews, role="query", batch_size=batch_size,
+                desc="BiEncoder review cache",
             )
             item_cls = self._biencoder_cache.get_many(
                 unique_items, role="item", batch_size=batch_size,
                 desc="BiEncoder item cache",
             )
-            # Apply the current trainable head after loading stable encoder CLS vectors.
             query_vectors = nn.functional.normalize(
                 self.projection(query_cls), p=2, dim=-1
-            )
+            ).view(len(query_review_groups), 5, -1)
             item_vectors = nn.functional.normalize(
                 self.projection(item_cls), p=2, dim=-1
             )
@@ -250,44 +253,47 @@ class LTRModel(nn.Module):
                     return torch.empty((0, self.projection_dim), device=DEVICE)
                 return torch.cat(chunks, dim=0)
 
-            query_vectors = encode_cls(query_texts, "Bi-Encoder query encoding")
+            query_vectors = encode_cls(
+                flat_reviews, "Bi-Encoder review encoding"
+            ).view(len(query_review_groups), 5, -1)
             item_vectors = encode_cls(unique_items, "Bi-Encoder item encoding")
 
         results = []
-        for query_vector, items in zip(query_vectors, candidate_texts):
-            indices = torch.tensor(
-                [item_to_index[item] for item in items],
-                dtype=torch.long,
-                device=DEVICE,
-            )
-            if indices.numel() == 0:
+        for review_vectors, items in zip(query_vectors, candidate_texts):
+            if not items:
                 results.append([])
                 continue
-            scores = item_vectors.index_select(0, indices) @ query_vector
-            results.append(scores.float().cpu().tolist())
+            indices = torch.tensor(
+                [item_to_index[item] for item in items],
+                dtype=torch.long, device=DEVICE,
+            )
+            candidate_vectors = item_vectors.index_select(0, indices)
+            results.append(
+                (candidate_vectors @ review_vectors.T).mean(dim=1).float().cpu().tolist()
+            )
         return results
 
     @torch.no_grad()
     def score_candidate_groups(
-        self, query_texts, candidate_texts, batch_size=64, desc=None,
+        self, query_review_groups, candidate_texts, batch_size=64, desc=None,
         use_cache=True, cache_dir="cache",
     ):
-        """Score query-candidate groups using cached CLS vectors and a single linear projection head."""
-        if len(query_texts) != len(candidate_texts):
-            raise ValueError("query_texts and candidate_texts must have equal lengths")
+        """Score groups using cached CLS vectors for each individual review."""
+        if len(query_review_groups) != len(candidate_texts):
+            raise ValueError("query_review_groups and candidate_texts must have equal lengths")
         self.eval()
         return self._score_biencoder_candidate_groups(
-            query_texts, candidate_texts, batch_size=batch_size, desc=desc,
+            query_review_groups, candidate_texts, batch_size=batch_size, desc=desc,
             use_cache=use_cache, cache_dir=str(Path(cache_dir) / "biencoder"),
         )
 
     @torch.no_grad()
-    def score_candidates(self, query_text, item_texts, batch_size=32):
+    def score_candidates(self, query_reviews, item_texts, batch_size=32):
         self.eval()
         scores = []
         for start in range(0, len(item_texts), batch_size):
             chunk = item_texts[start : start + batch_size]
-            query_batch = [query_text] * len(chunk)
+            query_batch = [query_reviews] * len(chunk)
             batch_scores = self.score_pairs(query_batch, chunk)
             scores.extend(batch_scores.float().cpu().tolist())
         return scores
@@ -330,7 +336,7 @@ def _sample_examples(train_queries, catalog, negatives=4, seed=42, hard_negative
                 negative_ids.append(item_id)
         examples.append(
             (
-                get_query_text(query),
+                get_query_reviews(query),
                 lookup[positive_id],
                 [lookup[item_id] for item_id in negative_ids],
             )
@@ -401,10 +407,10 @@ def train_ltr(
 
         for start in progress:
             batch = examples[start : start + batch_size]
-            query_texts, item_texts = [], []
+            query_review_groups, item_texts = [], []
             group_size = 1 + len(batch[0][2])
-            for query_text, positive_text, negative_texts in batch:
-                query_texts.extend([query_text] * (1 + len(negative_texts)))
+            for query_reviews, positive_text, negative_texts in batch:
+                query_review_groups.extend([query_reviews] * (1 + len(negative_texts)))
                 item_texts.extend([positive_text] + negative_texts)
 
             # Explicitly re-enable autograd in case the caller notebook is inside
@@ -412,7 +418,7 @@ def train_ltr(
             # enable_grad alone does not override inference_mode, which can disable
             # autograd graph construction even when parameters require gradients.
             with torch.inference_mode(False), torch.enable_grad():
-                scores = model.score_pairs(query_texts, item_texts).view(len(batch), group_size)
+                scores = model.score_pairs(query_review_groups, item_texts).view(len(batch), group_size)
                 loss = _objective_loss(scores, objective)
                 optimizer.zero_grad()
                 loss.backward()
