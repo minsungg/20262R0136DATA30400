@@ -183,7 +183,18 @@ class LateInteractionRetriever:
         before = self.connection.execute(
             "SELECT COUNT(*) FROM item_embeddings"
         ).fetchone()[0]
-        self._get_item_embeddings(item_texts, progress_desc=desc)
+
+        # Process bounded chunks. Returning all catalog token tensors at once
+        # would retain tens of thousands of vectors on the GPU unnecessarily.
+        for start in tqdm(
+            range(0, len(item_texts), self.batch_size),
+            desc=desc,
+            unit="batch",
+        ):
+            self._get_item_embeddings(
+                item_texts[start : start + self.batch_size]
+            )
+
         after = self.connection.execute(
             "SELECT COUNT(*) FROM item_embeddings"
         ).fetchone()[0]
