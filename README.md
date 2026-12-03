@@ -21,6 +21,7 @@ BM25는 두 집계 모드를 지원합니다.
 - BM25 (기본 scoring method 및 variant 비교)
 - Bi-Encoder (pretrained, without fine-tuning)
 - Late Interaction (frozen token embeddings; BM25 Top-50 MaxSim reranking)
+- Late Interaction LTR (token-level MaxSim fine-tuning; pointwise / pairwise / listwise; projection-only or full Transformer fine-tuning)
 - Bi-Encoder (fine-tuning; pointwise / pairwise / listwise; head-only or full Transformer fine-tuning)
 
 ## Experiment tracking
@@ -29,12 +30,14 @@ BM25는 두 집계 모드를 지원합니다.
 Run directory는 `experiments/runs/<run_id>/`에 생성됩니다. 모델 checkpoint와 대규모 임베딩은 Git에 커밋하지 않습니다.
 
 - `cache/biencoder/`: zero-shot catalog embeddings와 fine-tuned Bi-Encoder의 frozen CLS representations를 로컬에 저장합니다.
-- `cache/late_interaction/`: BM25 후보에 실제 등장한 item의 frozen token embeddings만 요청 시 계산해 SQLite에 로컬 저장합니다. 전체 catalog의 token embedding을 사전 생성하지 않으며, Query token embeddings는 매 요청 계산합니다. Fine-tuned 모델은 head-only 모드에서만 학습 중 CLS representation을 캐싱합니다. Full Transformer fine-tuning에서는 encoder 가중치가 변경되므로 학습 중 캐시를 사용하지 않고, 학습 후 갱신된 encoder 기준으로 추론 캐시를 생성합니다.
+- `cache/late_interaction/`: frozen Late Interaction baseline의 token embeddings를 SQLite에 저장합니다. 전용 notebook 셀에서 catalog 전체를 사전 생성하며, Query token embeddings는 요청 시 계산합니다.
+- `cache/late_interaction_ltr/`: fine-tuned Late Interaction 모델의 projected token embeddings를 SQLite에 저장합니다. 캐시 파일명은 학습 완료 후 encoder와 projection의 가중치 fingerprint로 구분되므로, 서로 다른 학습 결과의 임베딩이 섞이지 않습니다. 학습 중에는 encoder 또는 projection이 바뀌므로 item embedding cache를 사용하지 않습니다.
+- `cache/biencoder/`: zero-shot catalog embeddings와 fine-tuned Bi-Encoder의 frozen CLS representations를 로컬에 저장합니다. Bi-Encoder full Transformer fine-tuning에서는 학습 중 캐시를 사용하지 않습니다.
 
 LTR 노트북 설정의 `TRAIN_ENCODER`로 학습 범위를 선택합니다. 기본값 `False`는 기존처럼 projection head만 학습하며, `True`는 Transformer 전체와 projection head를 함께 fine-tuning합니다. Full fine-tuning에서는 `ENCODER_LEARNING_RATE`를 별도로 지정할 수 있습니다.
 - `cache/`는 `.gitignore`에 포함되어 GitHub에 업로드되지 않습니다.
 
-현재 노트북과 Python 모듈은 TF-IDF부터 Bi-Encoder까지의 실험만 유지합니다. CrossEncoder 및 ANN 관련 코드는 제거했습니다. Late Interaction은 frozen Transformer 기반 BM25 candidate reranking으로 별도 구현했습니다.
+Late Interaction fine-tuning은 별도 `scripts/late_interaction_ltr.py` 모듈에서 구현합니다. 기존 frozen baseline과 동일하게 BM25 Top-50 후보를 재정렬하지만, 학습 시에는 query-token별 MaxSim 점수에 pointwise / pairwise / listwise ranking loss를 적용합니다. `LI_LTR_TRAIN_ENCODER`로 projection layer만 학습하거나 Transformer 전체를 fine-tuning할 수 있습니다. fine-tuning 실험 셀은 Bi-Encoder LTR 셀에서 생성한 `train_hard_candidates`와 `val_candidates`를 재사용하므로, 해당 셀을 먼저 실행해야 합니다. CrossEncoder 및 ANN 관련 코드는 제거했습니다.
 
 ## 실행 방법
 Notebook에서 필요한 라이브러리를 설치하고 `main.ipynb`를 실행하세요.
