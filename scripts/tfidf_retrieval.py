@@ -4,7 +4,7 @@ from time import perf_counter
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 
-from .text_utils import get_item_text, get_query_text
+from .text_utils import get_item_text, get_query_reviews
 from .evaluation import evaluate_recall
 from .experiment.runner import ExperimentRun
 
@@ -19,16 +19,21 @@ class TFIDFRetriever:
         self.catalog_vectors = self.vectorizer.fit_transform(texts)
 
     def retrieve_with_scores(self, queries, top_k=10):
-        query_texts = [get_query_text(query) for query in queries]
-        query_vectors = self.vectorizer.transform(query_texts)
-        similarities = query_vectors @ self.catalog_vectors.T
-
+        """Average the five independent review-to-item TF-IDF cosine scores."""
+        review_texts = [
+            review for query in queries for review in get_query_reviews(query)
+        ]
+        review_vectors = self.vectorizer.transform(review_texts)
+        similarities = review_vectors @ self.catalog_vectors.T
         predictions, score_map = {}, {}
         for i, query in enumerate(queries):
-            row = similarities.getrow(i).toarray().ravel()
-            top_indices = np.argsort(row)[::-1][:top_k]
-            predictions[query["query_id"]] = [self.ids[j] for j in top_indices]
-            score_map[query["query_id"]] = [float(row[j]) for j in top_indices]
+            averaged = np.asarray(
+                similarities[i * 5:(i + 1) * 5].mean(axis=0)
+            ).ravel()
+            indices = np.argsort(averaged)[::-1][:top_k]
+            qid = query["query_id"]
+            predictions[qid] = [self.ids[j] for j in indices]
+            score_map[qid] = [float(averaged[j]) for j in indices]
         return predictions, score_map
 
     def retrieve(self, queries, top_k=10):
@@ -55,6 +60,7 @@ def run_tfidf_experiment(
         "architecture": "sparse_retrieval",
         "training_method": "none",
         "retriever": "TF-IDF",
+        "query_representation": "five_independent_reviews_mean_score",
         "max_features": max_features,
         "ngram_range": list(ngram_range),
         "top_k": top_k,
