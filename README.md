@@ -7,6 +7,15 @@
 - 데이터 파일은 `data/`에 위치합니다.
 - 공통 코드와 retrieval 모듈은 `scripts/`에 위치합니다.
 
+## Query representation
+각 query의 5개 리뷰를 하나의 문자열로 합치지 않고 독립된 입력으로 처리합니다. TF-IDF, BM25, zero-shot Bi-Encoder 및 fine-tuned Bi-Encoder 모두 리뷰별 item 점수를 계산한 뒤 산술평균하여 최종 순위를 결정합니다.
+
+BM25는 두 집계 모드를 지원합니다.
+- `exact`: 리뷰마다 전체 catalog의 BM25 점수를 계산한 뒤 5개 점수를 평균합니다.
+- `candidate`: 리뷰별 Top-C 후보의 합집합을 만든 뒤, 후보에 포함되지 않은 리뷰의 점수는 0으로 간주해 평균합니다. 더 빠르지만 근사 방식입니다.
+
+노트북의 `BM25_AGGREGATION_MODE`에서 선택할 수 있으며, BM25 grid 실험은 두 모드를 모두 비교합니다.
+
 ## 유지하는 실험
 - TF-IDF
 - BM25 (기본 scoring method 및 variant 비교)
@@ -18,7 +27,7 @@
 
 Run directory는 `experiments/runs/<run_id>/`에 생성됩니다. 모델 checkpoint와 대규모 임베딩은 Git에 커밋하지 않습니다.
 
-- `cache/biencoder/`: zero-shot catalog embeddings와 fine-tuned Bi-Encoder의 frozen CLS representations를 로컬에 저장합니다.
+- `cache/biencoder/`: zero-shot catalog embeddings와 fine-tuned Bi-Encoder의 frozen CLS representations를 로컬에 저장합니다. Fine-tuned 모델은 query의 리뷰별 CLS representation을 각각 캐싱합니다.
 - `cache/`는 `.gitignore`에 포함되어 GitHub에 업로드되지 않습니다.
 
 현재 노트북과 Python 모듈은 TF-IDF부터 Bi-Encoder까지의 실험만 유지합니다. CrossEncoder, Late Interaction, ANN 및 multi-stage 관련 코드는 제거했습니다.
