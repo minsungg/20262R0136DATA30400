@@ -40,9 +40,10 @@ def validate_data(catalog, train_gold, test_queries):
         if len(set(values)) != len(values):
             raise ValueError(f"{label.capitalize()} contain duplicate IDs.")
 
+    catalog_id_set = set(catalog_ids)
     unknown_positive_ids = {
         query["item_id"] for query in train_gold
-        if query["item_id"] not in set(catalog_ids)
+        if query["item_id"] not in catalog_id_set
     }
     if unknown_positive_ids:
         raise ValueError(
@@ -58,7 +59,7 @@ def validate_data(catalog, train_gold, test_queries):
                 f"Query {query.get('query_id')} must contain exactly five reviews."
             )
 
-    return catalog_ids, set(catalog_ids), test_query_ids
+    return catalog_ids, catalog_id_set, test_query_ids
 
 
 def split_train_validation(data, val_size=VAL_SIZE, seed=SEED):
