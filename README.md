@@ -29,7 +29,7 @@ BM25는 두 집계 모드를 지원합니다.
 Run directory는 `experiments/runs/<run_id>/`에 생성됩니다. 모델 checkpoint와 대규모 임베딩은 Git에 커밋하지 않습니다.
 
 - `cache/biencoder/`: zero-shot catalog embeddings와 fine-tuned Bi-Encoder의 frozen CLS representations를 로컬에 저장합니다.
-- `cache/late_interaction/`: Late Interaction의 frozen item token embeddings를 SQLite에 로컬 저장합니다. Query token embeddings는 요청 시 계산합니다. Fine-tuned 모델은 head-only 모드에서만 학습 중 CLS representation을 캐싱합니다. Full Transformer fine-tuning에서는 encoder 가중치가 변경되므로 학습 중 캐시를 사용하지 않고, 학습 후 갱신된 encoder 기준으로 추론 캐시를 생성합니다.
+- `cache/late_interaction/`: BM25 후보에 실제 등장한 item의 frozen token embeddings만 요청 시 계산해 SQLite에 로컬 저장합니다. 전체 catalog의 token embedding을 사전 생성하지 않으며, Query token embeddings는 매 요청 계산합니다. Fine-tuned 모델은 head-only 모드에서만 학습 중 CLS representation을 캐싱합니다. Full Transformer fine-tuning에서는 encoder 가중치가 변경되므로 학습 중 캐시를 사용하지 않고, 학습 후 갱신된 encoder 기준으로 추론 캐시를 생성합니다.
 
 LTR 노트북 설정의 `TRAIN_ENCODER`로 학습 범위를 선택합니다. 기본값 `False`는 기존처럼 projection head만 학습하며, `True`는 Transformer 전체와 projection head를 함께 fine-tuning합니다. Full fine-tuning에서는 `ENCODER_LEARNING_RATE`를 별도로 지정할 수 있습니다.
 - `cache/`는 `.gitignore`에 포함되어 GitHub에 업로드되지 않습니다.
