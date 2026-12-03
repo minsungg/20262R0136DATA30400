@@ -1,43 +1,76 @@
 # 20262R0136DATA30400
 
-고려대학교 빅데이터 분석(2026-2R) final project
+고려대학교 빅데이터 분석(2026-2R) Final Project
 
-## 실행 환경 및 프로젝트 구조
-- 프로젝트 root에서 `main.ipynb`를 실행합니다.
-- 데이터 파일은 `data/`에 위치합니다.
-- 공통 코드와 retrieval 모듈은 `scripts/`에 위치합니다.
+## 프로젝트 구성
+
+- `main.ipynb`: 데이터 로딩부터 validation 실험, 최종 submission까지의 실행 흐름
+- `data/`: catalog, train, test 데이터
+- `scripts/`: retrieval 모델, 학습 루프, 평가, 데이터 및 제출 유틸리티
+- `scripts/experiment/`: 실험별 설정·로그·metric·prediction 기록
+- `experiments/runs/`: 실행된 실험 결과
+
+노트북은 **Setup → TF-IDF → BM25 → Zero-shot Bi-Encoder → Frozen Late Interaction → Shared BM25 candidates → Fine-tuned Bi-Encoder → Fine-tuned Late Interaction → Submission** 순서로 구성되어 있습니다.
 
 ## Query representation
-각 query의 5개 리뷰를 하나의 문자열로 합치지 않고 독립된 입력으로 처리합니다. 모든 retrieval 모델(TF-IDF, BM25, zero-shot Bi-Encoder, fine-tuned Bi-Encoder)은 각 item에 대한 리뷰별 점수를 계산한 뒤, 점수가 높은 상위 N개를 평균하여 최종 순위를 결정합니다. `REVIEW_AGGREGATION_TOP_N`에서 N을 1~5로 설정하며, 기본값 1은 최댓값, 5는 다섯 리뷰 전체 평균과 같습니다.
 
-BM25는 두 집계 모드를 지원합니다.
-- `exact`: 리뷰마다 전체 catalog의 BM25 점수를 계산한 뒤 item별 상위 N개 점수를 평균합니다.
-- `candidate`: 리뷰별 Top-C 후보의 합집합을 만든 뒤, 후보에 포함되지 않은 리뷰의 점수는 0으로 간주하고 상위 N개 점수를 평균합니다. 더 빠르지만 근사 방식입니다.
+각 query의 5개 리뷰는 하나로 합치지 않고 독립적으로 처리합니다. 각 retrieval 방식은 리뷰별 점수를 계산한 뒤, item마다 상위 N개 점수의 평균으로 최종 순위를 정합니다.
 
-노트북의 `BM25_AGGREGATION_MODE`에서 선택할 수 있으며, BM25 grid 실험은 두 모드를 모두 비교합니다.
+`REVIEW_AGGREGATION_TOP_N`에서 N을 1~5로 설정합니다.
+- 1: 다섯 리뷰 중 가장 높은 점수
+- 5: 다섯 리뷰 점수 전체 평균
+
+BM25는 두 리뷰 집계 방식을 지원합니다.
+- `exact`: 각 리뷰에 대해 전체 catalog를 검색한 후 item별 상위 N개 점수를 집계합니다.
+- `candidate`: 리뷰별 Top-C 후보의 합집합을 만든 뒤, 누락된 리뷰-item 점수는 0으로 간주합니다. 더 빠른 근사 방식입니다.
 
 ## 유지하는 실험
-- TF-IDF
-- BM25 (기본 scoring method 및 variant 비교)
-- Bi-Encoder (pretrained, without fine-tuning)
-- Late Interaction (frozen token embeddings; BM25 Top-50 MaxSim reranking)
-- Late Interaction LTR (token-level MaxSim fine-tuning; pointwise / pairwise / listwise; projection-only or full Transformer fine-tuning)
-- Bi-Encoder (fine-tuning; pointwise / pairwise / listwise; head-only or full Transformer fine-tuning)
+
+| 방법 | 검색 / 재정렬 방식 | 학습 |
+|---|---|---|
+| TF-IDF | 전체 catalog lexical retrieval | 없음 |
+| BM25 | 전체 catalog lexical retrieval | 없음 |
+| Zero-shot Bi-Encoder | CLS embedding 기반 전체 catalog retrieval | 없음 |
+| Frozen Late Interaction | BM25 Top-50 후보에 token-level MaxSim 적용 | 없음 |
+| Fine-tuned Bi-Encoder | BM25 Top-50 후보 재정렬 | Pointwise / Pairwise / Listwise |
+| Fine-tuned Late Interaction | BM25 Top-50 후보에 token-level MaxSim 학습 | Pointwise / Pairwise / Listwise |
+
+두 fine-tuning 실험은 동일한 BM25 train/validation 후보군을 사용합니다. 후보군 생성 셀을 한 번 실행한 뒤 두 학습 셀에서 재사용하므로 BM25 index와 후보 검색을 중복 실행하지 않습니다.
+
+### Fine-tuning 설정
+
+- Bi-Encoder: `TRAIN_ENCODER=False`이면 projection head만 학습하고, `True`이면 Transformer 전체도 학습합니다.
+- Late Interaction: `LI_LTR_TRAIN_ENCODER=False`이면 token projection만 학습하고, `True`이면 Transformer 전체도 학습합니다.
+- Encoder와 projection layer에는 별도의 learning rate를 설정할 수 있습니다.
+- Full Transformer fine-tuning은 GPU 메모리를 더 많이 사용합니다. OOM이 발생하면 batch size를 줄입니다.
+
+## Embedding cache
+
+모든 cache는 로컬 `cache/` 아래에 저장되며 `.gitignore`에 포함되어 Git에 커밋되지 않습니다.
+
+- `cache/biencoder/`: zero-shot Bi-Encoder catalog CLS vectors 및 frozen encoder CLS representations
+- `cache/late_interaction/`: frozen Late Interaction catalog token vectors
+- `cache/late_interaction_ltr/`: fine-tuned Late Interaction의 projected token vectors. 모델 가중치 fingerprint별 SQLite 파일로 분리됩니다.
+
+Catalog cache는 작은 batch 단위로 생성해 GPU 메모리에 전체 catalog token vectors를 한꺼번에 올리지 않습니다. Fine-tuning 중에는 encoder/projection 가중치가 바뀌므로 stale item embedding cache를 사용하지 않습니다. 학습이 끝난 뒤 고정된 가중치로 inference cache를 생성합니다.
 
 ## Experiment tracking
-실험 관리 기반은 `scripts/experiment/`에 있습니다. `ExperimentRun`은 run directory, config snapshot, log, metrics, summary, predictions를 관리합니다.
 
-Run directory는 `experiments/runs/<run_id>/`에 생성됩니다. 모델 checkpoint와 대규모 임베딩은 Git에 커밋하지 않습니다.
+각 실험은 `experiments/runs/<run_id>/`에 별도 디렉터리를 생성하고 다음 파일을 저장합니다.
 
-- `cache/biencoder/`: zero-shot catalog embeddings와 fine-tuned Bi-Encoder의 frozen CLS representations를 로컬에 저장합니다.
-- `cache/late_interaction/`: frozen Late Interaction baseline의 token embeddings를 SQLite에 저장합니다. 전용 notebook 셀에서 catalog 전체를 사전 생성하며, Query token embeddings는 요청 시 계산합니다.
-- `cache/late_interaction_ltr/`: fine-tuned Late Interaction 모델의 projected token embeddings를 SQLite에 저장합니다. 캐시 파일명은 학습 완료 후 encoder와 projection의 가중치 fingerprint로 구분되므로, 서로 다른 학습 결과의 임베딩이 섞이지 않습니다. 학습 중에는 encoder 또는 projection이 바뀌므로 item embedding cache를 사용하지 않습니다.
-- `cache/biencoder/`: zero-shot catalog embeddings와 fine-tuned Bi-Encoder의 frozen CLS representations를 로컬에 저장합니다. Bi-Encoder full Transformer fine-tuning에서는 학습 중 캐시를 사용하지 않습니다.
+- `config.json`: 실험 설정과 실행 환경 정보
+- `log.txt`: 진행 로그
+- `metrics.json`: validation metric
+- `predictions.csv`: validation query별 ranked predictions
+- `summary.json`: 실행 상태와 요약
 
-LTR 노트북 설정의 `TRAIN_ENCODER`로 학습 범위를 선택합니다. 기본값 `False`는 기존처럼 projection head만 학습하며, `True`는 Transformer 전체와 projection head를 함께 fine-tuning합니다. Full fine-tuning에서는 `ENCODER_LEARNING_RATE`를 별도로 지정할 수 있습니다.
-- `cache/`는 `.gitignore`에 포함되어 GitHub에 업로드되지 않습니다.
-
-Late Interaction fine-tuning은 별도 `scripts/late_interaction_ltr.py` 모듈에서 구현합니다. 기존 frozen baseline과 동일하게 BM25 Top-50 후보를 재정렬하지만, 학습 시에는 query-token별 MaxSim 점수에 pointwise / pairwise / listwise ranking loss를 적용합니다. `LI_LTR_TRAIN_ENCODER`로 projection layer만 학습하거나 Transformer 전체를 fine-tuning할 수 있습니다. fine-tuning 실험 셀은 Bi-Encoder LTR 셀에서 생성한 `train_hard_candidates`와 `val_candidates`를 재사용하므로, 해당 셀을 먼저 실행해야 합니다. CrossEncoder 및 ANN 관련 코드는 제거했습니다.
+`experiments/registry.csv`와 `experiments/registry.jsonl`에는 run 요약이 누적됩니다. 모델 checkpoint와 대규모 embedding 파일은 저장소에 포함하지 않습니다.
 
 ## 실행 방법
-Notebook에서 필요한 라이브러리를 설치하고 `main.ipynb`를 실행하세요.
+
+1. 저장소를 실행 환경에 clone하거나 최신 변경사항을 pull합니다.
+2. 프로젝트 root에서 `main.ipynb`를 엽니다.
+3. 위에서부터 실행합니다. LTR 실험은 BM25 baseline 및 Shared BM25 candidates 셀을 먼저 실행해야 합니다.
+4. 마지막 Submission 섹션에서 `SUBMISSION_METHOD`를 선택해 test prediction을 생성합니다.
+
+Test prediction 생성은 마지막 Submission 셀에서만 수행합니다.
