@@ -136,12 +136,9 @@ class LateInteractionRetriever:
                 missing_by_hash.setdefault(text_hash, text)
         missing = list(missing_by_hash.items())
 
-        for start in tqdm(
-            range(0, len(missing), self.batch_size),
-            desc="Late Interaction item cache",
-            unit="batch",
-            disable=not missing,
-        ):
+        # The outer retrieve() loop already reports query-batch progress.
+        # Avoid creating a fresh nested tqdm bar for every query batch.
+        for start in range(0, len(missing), self.batch_size):
             batch = missing[start : start + self.batch_size]
             vectors = self._encode_token_batches(
                 [text for _, text in batch], desc=None
