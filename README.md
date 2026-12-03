@@ -10,7 +10,7 @@
 - `scripts/experiment/`: 실험별 설정·로그·metric·prediction 기록
 - `experiments/runs/`: 실행된 실험 결과
 
-노트북은 **Setup → TF-IDF → BM25 → Zero-shot Bi-Encoder → Frozen Late Interaction → Shared BM25 candidates → Fine-tuned Bi-Encoder → Fine-tuned Late Interaction → Submission** 순서로 구성되어 있습니다.
+노트북은 **Setup → TF-IDF → BM25 → Zero-shot Bi-Encoder → Shared BM25 candidates → Fine-tuned Bi-Encoder → Submission** 순서로 구성되어 있습니다.
 
 ## Query representation
 
@@ -31,17 +31,14 @@ BM25는 두 리뷰 집계 방식을 지원합니다.
 | TF-IDF | 전체 catalog lexical retrieval | 없음 |
 | BM25 | 전체 catalog lexical retrieval | 없음 |
 | Zero-shot Bi-Encoder | CLS embedding 기반 전체 catalog retrieval | 없음 |
-| Frozen Late Interaction | BM25 Top-50 후보에 token-level MaxSim 적용 | 없음 |
 | Fine-tuned Bi-Encoder | BM25 Top-50 후보 재정렬 | Pointwise / Pairwise / Listwise |
-| Fine-tuned Late Interaction | BM25 Top-50 후보에 token-level MaxSim 학습 | Pointwise / Pairwise / Listwise |
 
-두 fine-tuning 실험은 동일한 BM25 train/validation 후보군을 사용합니다. 후보군 생성 셀을 한 번 실행한 뒤 두 학습 셀에서 재사용하므로 BM25 index와 후보 검색을 중복 실행하지 않습니다.
+Fine-tuned Bi-Encoder는 BM25 train/validation 후보군을 사용합니다. 후보군 생성 셀에서 BM25 index를 재사용하므로 별도의 index build를 반복하지 않습니다.
 
 ### Fine-tuning 설정
 
 - Zero-shot Bi-Encoder 후보: `sentence-transformers/msmarco-MiniLM-L6-cos-v5` (CLS pooling), `facebook/contriever-msmarco` (attention-mask mean pooling). `BIENCODER_MODEL_KEY`로 선택합니다.
 - Bi-Encoder LTR: `TRAIN_ENCODER=False`이면 projection head만 학습하고, `True`이면 Transformer 전체도 학습합니다.
-- Late Interaction: `LI_LTR_TRAIN_ENCODER=False`이면 token projection만 학습하고, `True`이면 Transformer 전체도 학습합니다.
 - Encoder와 projection layer에는 별도의 learning rate를 설정할 수 있습니다.
 - Full Transformer fine-tuning은 GPU 메모리를 더 많이 사용합니다. OOM이 발생하면 batch size를 줄입니다.
 
@@ -50,8 +47,6 @@ BM25는 두 리뷰 집계 방식을 지원합니다.
 모든 cache는 로컬 `cache/` 아래에 저장되며 `.gitignore`에 포함되어 Git에 커밋되지 않습니다.
 
 - `cache/biencoder/`: zero-shot Bi-Encoder catalog vectors (pooling mode별 cache 분리)와 fine-tuned Bi-Encoder의 고정된 encoder CLS vectors. Head-only 학습은 frozen encoder cache를 학습 중에도 재사용하고, full fine-tuning은 학습 중 cache를 우회한 뒤 학습 완료 모델의 inference cache를 생성합니다.
-- `cache/late_interaction/`: frozen Late Interaction catalog token vectors
-- `cache/late_interaction_ltr/`: fine-tuned Late Interaction의 projected token vectors. 모델 가중치 fingerprint별 SQLite 파일로 분리됩니다.
 
 Catalog cache는 작은 batch 단위로 생성해 GPU 메모리에 전체 catalog token vectors를 한꺼번에 올리지 않습니다. Fine-tuning 중에는 encoder/projection 가중치가 바뀌므로 stale item embedding cache를 사용하지 않습니다. 학습이 끝난 뒤 고정된 가중치로 inference cache를 생성합니다.
 
@@ -71,7 +66,7 @@ Catalog cache는 작은 batch 단위로 생성해 GPU 메모리에 전체 catalo
 
 1. 저장소를 실행 환경에 clone하거나 최신 변경사항을 pull합니다.
 2. 프로젝트 root에서 `main.ipynb`를 엽니다.
-3. 위에서부터 실행합니다. LTR 실험은 BM25 baseline 및 Shared BM25 candidates 셀을 먼저 실행해야 합니다.
+3. 위에서부터 실행합니다. Bi-Encoder LTR은 BM25 baseline 및 Shared BM25 candidates 셀을 먼저 실행해야 합니다.
 4. 마지막 Submission 섹션에서 `SUBMISSION_METHOD`를 선택해 test prediction을 생성합니다.
 
 Test prediction 생성은 마지막 Submission 셀에서만 수행합니다.
