@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from sentence_transformers import SentenceTransformer
+from transformers import AutoTokenizer, AutoModel
 from tqdm.auto import tqdm
 
 from .config import DEVICE, EMBEDDING_BATCH_SIZE, RETRIEVAL_CHUNK_SIZE, TOP_K
@@ -49,9 +49,9 @@ class BiEncoderRetriever:
         self.max_seq_length = max_seq_length
         self.use_cache = use_cache
 
-        self.model = SentenceTransformer(model_name, device=self.device)
-        self.model.max_seq_length = max_seq_length
-        self.model.eval()
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+        self.encoder = AutoModel.from_pretrained(model_name).to(self.device)
+        self.encoder.eval()
 
         item_texts = [get_item_text(item) for item in catalog]
         fingerprint = self._make_fingerprint(item_texts)
@@ -78,13 +78,8 @@ class BiEncoderRetriever:
             print("Building catalog embeddings...")
             start = time.perf_counter()
 
-            self.item_embeddings = self.model.encode(
-                item_texts,
-                batch_size=batch_size,
-                show_progress_bar=True,
-                convert_to_tensor=True,
-                normalize_embeddings=True,
-                convert_to_numpy=False,
+            self.item_embeddings = self._encode_texts(
+                item_texts, show_progress=True, desc="Catalog CLS encoding"
             )
 
             self.cache_info["catalog_encoding_time_sec"] = (
@@ -93,6 +88,30 @@ class BiEncoderRetriever:
 
             if use_cache:
                 self._save_cache(fingerprint)
+
+    @torch.no_grad()
+    def _encode_texts(self, texts, show_progress=False, desc="CLS encoding"):
+        """Encode text using only the final hidden state of the CLS token."""
+        chunks = []
+        iterator = range(0, len(texts), self.batch_size)
+        if show_progress:
+            iterator = tqdm(iterator, desc=desc, unit="batch")
+        for start in iterator:
+            batch = texts[start:start + self.batch_size]
+            tokens = self.tokenizer(
+                batch,
+                padding=True,
+                truncation=True,
+                max_length=self.max_seq_length,
+                return_tensors="pt",
+            )
+            tokens = {key: value.to(self.device) for key, value in tokens.items()}
+            cls = self.encoder(**tokens).last_hidden_state[:, 0, :]
+            cls = torch.nn.functional.normalize(cls, p=2, dim=-1)
+            chunks.append(cls)
+        if not chunks:
+            return torch.empty((0, self.encoder.config.hidden_size), device=self.device)
+        return torch.cat(chunks, dim=0)
 
     @property
     def cache_hit(self):
@@ -119,6 +138,8 @@ class BiEncoderRetriever:
             "num_items": len(item_texts),
             "catalog_ids": [str(item_id) for item_id in self.ids],
             "normalization": "l2",
+            "pooling": "cls",
+            "embedding_version": "cls_only_v1",
             "text_builder": "get_item_text_v1",
         }
         digest.update(json.dumps(settings, sort_keys=True).encode("utf-8"))
@@ -149,6 +170,10 @@ class BiEncoderRetriever:
             if metadata.get("num_items") != expected_size:
                 return False
             if metadata.get("normalization") != "l2":
+                return False
+            if metadata.get("pooling") != "cls":
+                return False
+            if metadata.get("embedding_version") != "cls_only_v1":
                 return False
 
             embeddings = np.load(self.cache_path, mmap_mode="r")
@@ -196,6 +221,8 @@ class BiEncoderRetriever:
             "embedding_dim": int(embeddings.shape[1]),
             "dtype": "float16",
             "normalization": "l2",
+            "pooling": "cls",
+            "embedding_version": "cls_only_v1",
         }
 
         with temp_metadata.open("w", encoding="utf-8") as file:
@@ -222,14 +249,7 @@ class BiEncoderRetriever:
             review_texts = [
                 review for query in batch for review in get_query_reviews(query)
             ]
-            review_embeddings = self.model.encode(
-                review_texts,
-                batch_size=self.batch_size,
-                show_progress_bar=False,
-                convert_to_tensor=True,
-                normalize_embeddings=True,
-                convert_to_numpy=False,
-            ).view(len(batch), 5, -1)
+            review_embeddings = self._encode_texts(review_texts).view(len(batch), 5, -1)
             similarities = torch.einsum(
                 "qrd,nd->qrn", review_embeddings, self.item_embeddings
             ).mean(dim=1)
