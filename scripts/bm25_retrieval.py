@@ -32,6 +32,10 @@ class BM25Retriever:
             )
 
         self.ids = list(catalog_ids)
+        if len(catalog) != len(self.ids):
+            raise ValueError("catalog and catalog_ids must have equal lengths")
+        if len(set(self.ids)) != len(self.ids):
+            raise ValueError("catalog_ids must be unique")
         tokens = bm25s.tokenize(
             [get_item_text(item) for item in catalog],
             stopwords="en",
