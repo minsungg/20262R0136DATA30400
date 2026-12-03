@@ -105,5 +105,7 @@ def train_contriever_mnrl(train_queries, catalog, epochs=3, batch_size=64, learn
             scheduler.step()
             progress.set_postfix(loss=f"{loss.item():.4f}", lr=f"{scheduler.get_last_lr()[0]:.2e}")
     stats["training_time_sec"] = round(time.perf_counter() - started, 3)
+    model.encoder.gradient_checkpointing_disable()
+    model.encoder.eval()
     model.training_stats = stats
     return model, stats["training_time_sec"]
