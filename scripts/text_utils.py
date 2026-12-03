@@ -1,4 +1,21 @@
 def get_item_text(item):
- return " ".join(str(item[k]) for k in ("title","name","description","text") if item.get(k))
+    return " ".join(
+        str(item[k]) for k in ("title", "name", "description", "text")
+        if item.get(k)
+    )
+
+
+def get_query_reviews(instance):
+    """Return the five review texts separately, preserving review order."""
+    reviews = [str(r.get("text", "")).strip() for r in instance["reviews"]]
+    if len(reviews) != 5:
+        raise ValueError(
+            f"Expected exactly five reviews for query {instance.get('query_id')}, "
+            f"got {len(reviews)}"
+        )
+    return reviews
+
+
 def get_query_text(instance):
- return " ".join(str(r["text"]) for r in instance["reviews"] if r.get("text"))
+    """Legacy helper; new retrieval paths should use get_query_reviews."""
+    return " ".join(text for text in get_query_reviews(instance) if text)
