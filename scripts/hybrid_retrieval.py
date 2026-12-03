@@ -230,6 +230,7 @@ def run_hybrid_crossencoder_experiment(
     timings["dense_cache_encoding_sec"] = cache_info["encoding_time_sec"]
     timings["dense_cache_load_sec"] = cache_info["cache_load_time_sec"]
     t0 = time.perf_counter()
+    bm25_top_hybrid_budget = {qid: items[:hybrid_k] for qid, items in bm25_candidates.items()}
     hybrid_candidates, hybrid_scores = weighted_reciprocal_rank_fusion(
         bm25_candidates, dense_candidates, alpha=alpha, top_k=hybrid_k
     )
@@ -240,7 +241,7 @@ def run_hybrid_crossencoder_experiment(
         cross_encoder_name, max_length=cross_encoder_max_length,
         batch_size=cross_encoder_batch_size,
     )
-    bm25_ce, _ = cross_encoder.rerank(queries, bm25_candidates, catalog_by_id, top_k=final_k)
+    bm25_ce, _ = cross_encoder.rerank(queries, bm25_top_hybrid_budget, catalog_by_id, top_k=final_k)
     timings["cross_encoder_bm25_sec"] = time.perf_counter()-t0
     t0 = time.perf_counter()
     hybrid_ce, _ = cross_encoder.rerank(queries, hybrid_candidates, catalog_by_id, top_k=final_k)
@@ -249,11 +250,11 @@ def run_hybrid_crossencoder_experiment(
     metrics = {
         "BM25": {
             **evaluate_recall(bm25_candidates, qrels, k=10, show_progress=False),
-            **{f"Recall@{bm25_k}": evaluate_recall(bm25_candidates, qrels, k=bm25_k, show_progress=False)[f"Recall@{bm25_k}"]},
+            **{f"Recall@{hybrid_k}": evaluate_recall(bm25_candidates, qrels, k=hybrid_k, show_progress=False)[f"Recall@{hybrid_k}"]},
         },
         "Dense": {
             **evaluate_recall(dense_candidates, qrels, k=10, show_progress=False),
-            **{f"Recall@{dense_k}": evaluate_recall(dense_candidates, qrels, k=dense_k, show_progress=False)[f"Recall@{dense_k}"]},
+            **{f"Recall@{hybrid_k}": evaluate_recall(dense_candidates, qrels, k=hybrid_k, show_progress=False)[f"Recall@{hybrid_k}"]},
         },
         "Hybrid": {
             **evaluate_recall(hybrid_candidates, qrels, k=10, show_progress=False),
@@ -263,15 +264,17 @@ def run_hybrid_crossencoder_experiment(
         "Hybrid_CrossEncoder": evaluate_recall(hybrid_ce, qrels, k=final_k, show_progress=False),
     }
     gold = {qid: set(items) for qid, items in qrels.items()}
-    bm25_hit = {qid for qid, items in bm25_candidates.items() if gold.get(qid, set()) & set(items)}
+    bm25_hit = {qid for qid, items in bm25_top_hybrid_budget.items() if gold.get(qid, set()) & set(items)}
     hybrid_hit = {qid for qid, items in hybrid_candidates.items() if gold.get(qid, set()) & set(items)}
-    bm25_ce_hit = {qid for qid, items in bm25_candidates.items() if gold.get(qid, set()) & set(items[:final_k])}
+    bm25_ce_hit = {qid for qid, items in bm25_ce.items() if gold.get(qid, set()) & set(items)}
     hybrid_ce_hit = {qid for qid, items in hybrid_candidates.items() if gold.get(qid, set()) & set(items[:final_k])}
     metrics["candidate_changes"] = {
         "hybrid_new_gold_queries_vs_bm25": len(hybrid_hit-bm25_hit),
         "hybrid_lost_gold_queries_vs_bm25": len(bm25_hit-hybrid_hit),
         "bm25_ce_top10_gold_queries": len(bm25_ce_hit),
         "hybrid_ce_top10_gold_queries": len(hybrid_ce_hit),
+        "bm25_top50_gold_queries": len(bm25_hit),
+        "hybrid_top50_gold_queries": len(hybrid_hit),
     }
     metrics["timings_sec"] = timings
     metrics["settings"] = {
