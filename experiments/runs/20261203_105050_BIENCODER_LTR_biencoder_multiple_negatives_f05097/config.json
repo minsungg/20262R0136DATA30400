@@ -1,0 +1,23 @@
+{
+  "experiment_id": "BIENCODER_LTR",
+  "name": "biencoder_multiple_negatives",
+  "architecture": "biencoder",
+  "objective": "multiple_negatives",
+  "encoder_training": "full_finetuning",
+  "loss": "multiple_negatives",
+  "validation_candidate_generation": "BM25_lucene",
+  "candidate_k": 50,
+  "model_name": "facebook/contriever-msmarco",
+  "epochs": 3,
+  "batch_size": 64,
+  "max_length": 512,
+  "learning_rate": 2e-05,
+  "warmup_ratio": 0.06,
+  "use_amp": true,
+  "drop_last": true,
+  "num_train_queries": 18000,
+  "num_validation_queries": 2000,
+  "run_id": "20261203_105050_BIENCODER_LTR_biencoder_multiple_negatives_f05097",
+  "git_commit": "c61b774e1c9d4471506f8cb87e943d941e133433",
+  "started_at": "2026-12-03T10:50:50+00:00"
+}
