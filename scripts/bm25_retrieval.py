@@ -4,7 +4,7 @@ from time import perf_counter
 
 import bm25s
 
-from .text_utils import get_item_text, get_query_text
+from .text_utils import get_item_text, get_query_reviews
 from .evaluation import evaluate_recall
 from .experiment.runner import ExperimentRun
 
@@ -21,6 +21,9 @@ class BM25Retriever:
         k1=1.5,
         b=0.75,
         method="lucene",
+        aggregation_mode="candidate",
+        candidate_multiplier=5,
+        review_batch_size=32,
     ):
         if method not in BM25_METHODS:
             raise ValueError(
@@ -37,35 +40,65 @@ class BM25Retriever:
         self.method = method
         self.k1 = k1
         self.b = b
+        if aggregation_mode not in ("exact", "candidate"):
+            raise ValueError("aggregation_mode must be 'exact' or 'candidate'")
+        if candidate_multiplier < 1 or review_batch_size < 1:
+            raise ValueError("candidate_multiplier and review_batch_size must be positive")
+        self.aggregation_mode = aggregation_mode
+        self.candidate_multiplier = candidate_multiplier
+        self.review_batch_size = review_batch_size
         self.index = bm25s.BM25(method=method, k1=k1, b=b)
         self.index.index(tokens, show_progress=False)
 
-    def retrieve_with_scores(self, queries, top_k=10):
-        """Return ranked item IDs and corresponding BM25 scores per query."""
-        tokens = bm25s.tokenize(
-            [get_query_text(query) for query in queries],
-            stopwords="en",
-            show_progress=False,
+    def retrieve_with_scores(self, queries, top_k=10, aggregation_mode=None):
+        """Rank by mean per-review BM25 score.
+
+        exact: score every catalog item for every review before averaging.
+        candidate: union each review's Top-C candidates and treat omitted
+        review-item scores as zero (a faster approximation).
+        """
+        mode = aggregation_mode or self.aggregation_mode
+        if mode not in ("exact", "candidate"):
+            raise ValueError("aggregation_mode must be 'exact' or 'candidate'")
+        if top_k < 1:
+            raise ValueError("top_k must be positive")
+
+        review_texts = [
+            review for query in queries for review in get_query_reviews(query)
+        ]
+        predictions, score_map = {}, {}
+        accumulated = [dict() for _ in queries]
+        candidate_k = (
+            len(self.ids) if mode == "exact"
+            else min(len(self.ids), max(top_k * self.candidate_multiplier, top_k))
         )
-        results, scores = self.index.retrieve(
-            tokens,
-            corpus=self.ids,
-            k=top_k,
-            show_progress=False,
-            leave_progress=False,
-        )
-        predictions = {
-            query["query_id"]: list(results[i])
-            for i, query in enumerate(queries)
-        }
-        score_map = {
-            query["query_id"]: [float(score) for score in scores[i]]
-            for i, query in enumerate(queries)
-        }
+
+        for start in range(0, len(review_texts), self.review_batch_size):
+            batch_reviews = review_texts[start:start + self.review_batch_size]
+            tokens = bm25s.tokenize(
+                batch_reviews, stopwords="en", show_progress=False
+            )
+            results, scores = self.index.retrieve(
+                tokens, corpus=self.ids, k=candidate_k,
+                show_progress=False, leave_progress=False,
+            )
+            for offset, (item_ids, item_scores) in enumerate(zip(results, scores)):
+                bucket = accumulated[(start + offset) // 5]
+                for item_id, score in zip(item_ids, item_scores):
+                    bucket[item_id] = bucket.get(item_id, 0.0) + float(score)
+
+        for query, totals in zip(queries, accumulated):
+            ranked = sorted(
+                ((item_id, total / 5.0) for item_id, total in totals.items()),
+                key=lambda pair: pair[1], reverse=True
+            )[:top_k]
+            qid = query["query_id"]
+            predictions[qid] = [item_id for item_id, _ in ranked]
+            score_map[qid] = [float(score) for _, score in ranked]
         return predictions, score_map
 
-    def retrieve(self, queries, top_k=10):
-        predictions, _ = self.retrieve_with_scores(queries, top_k=top_k)
+    def retrieve(self, queries, top_k=10, aggregation_mode=None):
+        predictions, _ = self.retrieve_with_scores(queries, top_k=top_k, aggregation_mode=aggregation_mode)
         return predictions
 
 
@@ -78,6 +111,8 @@ def run_bm25_experiment(
     k1=1.5,
     b=0.75,
     method="lucene",
+    aggregation_mode="candidate",
+    candidate_multiplier=5,
     experiment_root="experiments",
     experiment_id="BM25",
     name="BM25_baseline",
@@ -94,6 +129,9 @@ def run_bm25_experiment(
         "training_method": "none",
         "retriever": "BM25",
         "method": method,
+        "aggregation_mode": aggregation_mode,
+        "candidate_multiplier": candidate_multiplier,
+        "query_representation": "five_independent_reviews_mean_score",
         "k1": k1,
         "b": b,
         "top_k": top_k,
@@ -108,7 +146,9 @@ def run_bm25_experiment(
         )
         index_start = perf_counter()
         retriever = BM25Retriever(
-            catalog, catalog_ids, k1=k1, b=b, method=method
+            catalog, catalog_ids, k1=k1, b=b, method=method,
+            aggregation_mode=aggregation_mode,
+            candidate_multiplier=candidate_multiplier,
         )
         index_build_time = perf_counter() - index_start
         run.logger.info("BM25 index built in %.3f sec", index_build_time)
@@ -116,7 +156,7 @@ def run_bm25_experiment(
         run.logger.info("Retrieving validation candidates")
         retrieval_start = perf_counter()
         predictions, scores = retriever.retrieve_with_scores(
-            validation_queries, top_k=top_k
+            validation_queries, top_k=top_k, aggregation_mode=aggregation_mode
         )
         inference_time = perf_counter() - retrieval_start
 
@@ -147,6 +187,7 @@ def run_bm25_grid_experiment(
     parameter_settings=None,
     experiment_root="experiments",
     experiment_id="BM25_VARIANTS",
+    aggregation_modes=("candidate", "exact"),
 ):
     """Run comparable validation experiments across BM25 variants/settings.
 
@@ -174,25 +215,23 @@ def run_bm25_grid_experiment(
         for settings in parameter_settings:
             k1 = settings.get("k1", 1.5)
             b = settings.get("b", 0.75)
-            run_name = f"BM25_{method}_k1-{k1}_b-{b}"
-            key = (method, k1, b)
-
-            _, metrics, _ = run_bm25_experiment(
-                catalog=catalog,
-                catalog_ids=catalog_ids,
-                validation_queries=validation_queries,
-                qrels=qrels,
-                top_k=top_k,
-                k1=k1,
-                b=b,
-                method=method,
-                experiment_root=experiment_root,
-                experiment_id=experiment_id,
-                name=run_name,
-            )
-            # Predictions are already persisted by ExperimentRun. Keep only
-            # compact metrics here so multiple full-catalog indexes/results
-            # are not retained in memory across grid runs.
-            results[key] = metrics
+            for aggregation_mode in aggregation_modes:
+                run_name = f"BM25_{method}_{aggregation_mode}_k1-{k1}_b-{b}"
+                key = (method, aggregation_mode, k1, b)
+                _, metrics, _ = run_bm25_experiment(
+                    catalog=catalog,
+                    catalog_ids=catalog_ids,
+                    validation_queries=validation_queries,
+                    qrels=qrels,
+                    top_k=top_k,
+                    k1=k1,
+                    b=b,
+                    method=method,
+                    aggregation_mode=aggregation_mode,
+                    experiment_root=experiment_root,
+                    experiment_id=experiment_id,
+                    name=run_name,
+                )
+                results[key] = metrics
 
     return results
