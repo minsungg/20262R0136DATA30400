@@ -40,6 +40,16 @@ def validate_data(catalog, train_gold, test_queries):
         if len(set(values)) != len(values):
             raise ValueError(f"{label.capitalize()} contain duplicate IDs.")
 
+    unknown_positive_ids = {
+        query["item_id"] for query in train_gold
+        if query["item_id"] not in set(catalog_ids)
+    }
+    if unknown_positive_ids:
+        raise ValueError(
+            f"Training labels contain item IDs outside the catalog: "
+            f"{list(unknown_positive_ids)[:5]}"
+        )
+
     all_queries = [*train_gold, *test_queries]
     for query in all_queries:
         reviews = query.get("reviews", [])
