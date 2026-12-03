@@ -340,22 +340,24 @@ def run_late_interaction_experiment(
             aggregation_top_n=aggregation_top_n,
             cache_dir=cache_dir,
         )
-        inference_start = time.perf_counter()
-        predictions, scores = retriever.retrieve(
-            validation_queries, candidates, item_lookup, top_k=top_k
-        )
-        inference_time = time.perf_counter() - inference_start
-        metrics = evaluate_recall(predictions, qrels, k=top_k)
-        metrics.update({
-            "candidate_recall": candidate_recall[f"Recall@{candidate_k}"],
-            "candidate_retrieval_time_sec": round(candidate_time, 3),
-            "reranking_time_sec": round(inference_time, 3),
-            "reranking_time_per_query_sec": round(
-                inference_time / max(len(validation_queries), 1), 6
-            ),
-        })
-        run.log_metrics(metrics)
-        run.save_predictions(predictions, scores)
-        run.logger.info("Late Interaction experiment complete: %s", metrics)
-        retriever.close()
+        try:
+            inference_start = time.perf_counter()
+            predictions, scores = retriever.retrieve(
+                validation_queries, candidates, item_lookup, top_k=top_k
+            )
+            inference_time = time.perf_counter() - inference_start
+            metrics = evaluate_recall(predictions, qrels, k=top_k)
+            metrics.update({
+                "candidate_recall": candidate_recall[f"Recall@{candidate_k}"],
+                "candidate_retrieval_time_sec": round(candidate_time, 3),
+                "reranking_time_sec": round(inference_time, 3),
+                "reranking_time_per_query_sec": round(
+                    inference_time / max(len(validation_queries), 1), 6
+                ),
+            })
+            run.log_metrics(metrics)
+            run.save_predictions(predictions, scores)
+            run.logger.info("Late Interaction experiment complete: %s", metrics)
+        finally:
+            retriever.close()
     return predictions, metrics
