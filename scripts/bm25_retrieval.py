@@ -24,6 +24,7 @@ class BM25Retriever:
         aggregation_mode="candidate",
         candidate_multiplier=5,
         review_batch_size=32,
+        aggregation_top_n=1,
     ):
         if method not in BM25_METHODS:
             raise ValueError(
@@ -31,6 +32,9 @@ class BM25Retriever:
                 f"Choose from: {', '.join(BM25_METHODS)}"
             )
 
+        if not 1 <= aggregation_top_n <= 5:
+            raise ValueError(f"aggregation_top_n must be between 1 and 5, got {aggregation_top_n}")
+        self.aggregation_top_n = aggregation_top_n
         self.ids = list(catalog_ids)
         if len(catalog) != len(self.ids):
             raise ValueError("catalog and catalog_ids must have equal lengths")
@@ -55,11 +59,10 @@ class BM25Retriever:
         self.index.index(tokens, show_progress=False)
 
     def retrieve_with_scores(self, queries, top_k=10, aggregation_mode=None):
-        """Rank by mean per-review BM25 score.
+        """Rank by each item's mean of its top-N per-review BM25 scores.
 
-        Exact mode processes one query at a time and retains only its final Top-k
-        results, bounding peak memory. Candidate mode uses a Top-C union and
-        treats omitted review-item scores as zero.
+        Exact mode scores every catalog item per review. Candidate mode uses a
+        Top-C union and treats omitted review-item scores as zero.
         """
         mode = aggregation_mode or self.aggregation_mode
         if mode not in ("exact", "candidate"):
@@ -76,7 +79,7 @@ class BM25Retriever:
 
         if mode == "exact":
             for query in queries:
-                totals = {}
+                item_review_scores = {}
                 reviews = get_query_reviews(query)
                 for start in range(0, len(reviews), self.review_batch_size):
                     batch_reviews = reviews[start:start + self.review_batch_size]
@@ -87,9 +90,10 @@ class BM25Retriever:
                     )
                     for item_ids, item_scores in zip(results, scores):
                         for item_id, score in zip(item_ids, item_scores):
-                            totals[item_id] = totals.get(item_id, 0.0) + float(score)
+                            item_review_scores.setdefault(item_id, []).append(float(score))
                 ranked = sorted(
-                    ((item_id, total / 5.0) for item_id, total in totals.items()),
+                    ((item_id, sum(sorted(scores, reverse=True)[:self.aggregation_top_n]) / self.aggregation_top_n)
+                     for item_id, scores in item_review_scores.items()),
                     key=lambda pair: pair[1], reverse=True
                 )[:top_k]
                 qid = query["query_id"]
@@ -109,10 +113,11 @@ class BM25Retriever:
             for offset, (item_ids, item_scores) in enumerate(zip(results, scores)):
                 bucket = accumulated[(start + offset) // 5]
                 for item_id, score in zip(item_ids, item_scores):
-                    bucket[item_id] = bucket.get(item_id, 0.0) + float(score)
+                    bucket.setdefault(item_id, []).append(float(score))
         for query, totals in zip(queries, accumulated):
             ranked = sorted(
-                ((item_id, total / 5.0) for item_id, total in totals.items()),
+                ((item_id, sum(sorted(scores, reverse=True)[:self.aggregation_top_n]) / self.aggregation_top_n)
+                 for item_id, scores in totals.items()),
                 key=lambda pair: pair[1], reverse=True
             )[:top_k]
             qid = query["query_id"]
@@ -136,6 +141,7 @@ def run_bm25_experiment(
     method="lucene",
     aggregation_mode="candidate",
     candidate_multiplier=5,
+    aggregation_top_n=1,
     experiment_root="experiments",
     experiment_id="BM25",
     name="BM25_baseline",
@@ -154,7 +160,8 @@ def run_bm25_experiment(
         "method": method,
         "aggregation_mode": aggregation_mode,
         "candidate_multiplier": candidate_multiplier,
-        "query_representation": "five_independent_reviews_mean_score",
+        "query_representation": "top_n_of_five_independent_review_scores",
+        "aggregation_top_n": aggregation_top_n,
         "k1": k1,
         "b": b,
         "top_k": top_k,
@@ -172,6 +179,7 @@ def run_bm25_experiment(
             catalog, catalog_ids, k1=k1, b=b, method=method,
             aggregation_mode=aggregation_mode,
             candidate_multiplier=candidate_multiplier,
+            aggregation_top_n=aggregation_top_n,
         )
         index_build_time = perf_counter() - index_start
         run.logger.info("BM25 index built in %.3f sec", index_build_time)
@@ -211,6 +219,7 @@ def run_bm25_grid_experiment(
     experiment_root="experiments",
     experiment_id="BM25_VARIANTS",
     aggregation_modes=("candidate", "exact"),
+    aggregation_top_n=1,
 ):
     """Run comparable validation experiments across BM25 variants/settings.
 
@@ -254,6 +263,7 @@ def run_bm25_grid_experiment(
                     experiment_root=experiment_root,
                     experiment_id=experiment_id,
                     name=run_name,
+                    aggregation_top_n=aggregation_top_n,
                 )
                 results[key] = metrics
 
