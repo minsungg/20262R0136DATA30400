@@ -107,8 +107,13 @@ class LateInteractionRetriever:
         return outputs
 
     @torch.no_grad()
-    def _get_item_embeddings(self, texts):
-        """Load item token vectors from SQLite and encode only cache misses."""
+    def _get_item_embeddings(self, texts, progress_desc=None):
+        """Load item token vectors from SQLite and encode only cache misses.
+
+        progress_desc is used only by the explicit cache-preparation notebook
+        cell. Retrieval leaves it unset to avoid nested progress bars.
+        """
+
         if not texts:
             return []
         if not self.use_cache:
@@ -136,9 +141,13 @@ class LateInteractionRetriever:
                 missing_by_hash.setdefault(text_hash, text)
         missing = list(missing_by_hash.items())
 
-        # The outer retrieve() loop already reports query-batch progress.
-        # Avoid creating a fresh nested tqdm bar for every query batch.
-        for start in range(0, len(missing), self.batch_size):
+        # Show progress only during the dedicated, one-time cache preparation.
+        # Normal retrieval is already covered by its outer query-batch bar.
+        starts = range(0, len(missing), self.batch_size)
+        if progress_desc is not None and missing:
+            starts = tqdm(starts, total=(len(missing) + self.batch_size - 1) // self.batch_size,
+                          desc=progress_desc, unit="batch")
+        for start in starts:
             batch = missing[start : start + self.batch_size]
             vectors = self._encode_token_batches(
                 [text for _, text in batch], desc=None
@@ -162,6 +171,23 @@ class LateInteractionRetriever:
             self.connection.commit()
 
         return [found[text_hash] for text_hash in hashes]
+
+    @torch.no_grad()
+    def prepare_item_cache(self, item_texts, desc="Late Interaction catalog embeddings"):
+        """Precompute and persist token embeddings for the supplied catalog texts."""
+        if not self.use_cache:
+            raise RuntimeError("prepare_item_cache requires use_cache=True")
+        item_texts = list(item_texts)
+        if not item_texts:
+            return 0
+        before = self.connection.execute(
+            "SELECT COUNT(*) FROM item_embeddings"
+        ).fetchone()[0]
+        self._get_item_embeddings(item_texts, progress_desc=desc)
+        after = self.connection.execute(
+            "SELECT COUNT(*) FROM item_embeddings"
+        ).fetchone()[0]
+        return max(after - before, 0)
 
     @staticmethod
     def _mean_maxsim(query_tokens, item_tokens):
