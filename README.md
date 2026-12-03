@@ -40,8 +40,11 @@ Fine-tuned Bi-Encoder는 BM25 train/validation 후보군을 사용합니다. 후
 
 - Zero-shot Bi-Encoder 후보: `sentence-transformers/msmarco-MiniLM-L6-cos-v5` (CLS pooling), `facebook/contriever-msmarco` (attention-mask mean pooling). `BIENCODER_MODEL_KEY`로 선택합니다.
 - Bi-Encoder LTR은 별도 projection head 없이 Transformer의 CLS embedding을 L2 정규화한 뒤 cosine similarity로 직접 점수를 계산합니다.
-- Fine-tuning 시 Transformer 전체를 학습하며, `LEARNING_RATE`가 encoder의 learning rate입니다.
-- Encoder 전체를 학습하므로 GPU 메모리를 더 많이 사용합니다. OOM이 발생하면 batch size를 줄입니다.
+- 기본 LTR 실험은 `facebook/contriever-msmarco` 전체 encoder를 Multiple Negatives Ranking 방식으로 fine-tune합니다. 다섯 리뷰를 `[SEP]`로 연결해 query 하나로 만들고, cosine similarity에 temperature scale 20을 적용합니다.
+- 기본 설정: batch size 64, 3 epochs, max length 512, learning rate `2e-5`, warmup ratio 6% (전체 step의 올림), AMP 사용, `drop_last=True`.
+- 배치 안에서 동일한 정답 `item_id`가 반복되면 해당 상품 후보 열을 하나로 합치고, 그 상품을 정답으로 갖는 모든 query에 positive로 처리합니다. 따라서 false negative가 발생하지 않습니다.
+- 실제 optimizer step 수와 warmup step 수를 실험 metrics에 기록합니다. 학습 샘플 1,000개라면 epoch당 15 step, 총 45 step, warmup 3 step입니다.
+- AMP와 gradient checkpointing을 사용하지만 batch 64 / length 512는 GPU 메모리를 많이 사용할 수 있습니다. OOM이면 batch size를 줄여야 하며, 이 경우 in-batch negative 개수도 줄어듭니다.
 
 
 ### Hybrid BM25 + Dense → Cross-Encoder
