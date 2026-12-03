@@ -20,14 +20,16 @@ BM25는 두 집계 모드를 지원합니다.
 - TF-IDF
 - BM25 (기본 scoring method 및 variant 비교)
 - Bi-Encoder (pretrained, without fine-tuning)
-- Bi-Encoder (fine-tuning; pointwise / pairwise / listwise)
+- Bi-Encoder (fine-tuning; pointwise / pairwise / listwise; head-only or full Transformer fine-tuning)
 
 ## Experiment tracking
 실험 관리 기반은 `scripts/experiment/`에 있습니다. `ExperimentRun`은 run directory, config snapshot, log, metrics, summary, predictions를 관리합니다.
 
 Run directory는 `experiments/runs/<run_id>/`에 생성됩니다. 모델 checkpoint와 대규모 임베딩은 Git에 커밋하지 않습니다.
 
-- `cache/biencoder/`: zero-shot catalog embeddings와 fine-tuned Bi-Encoder의 frozen CLS representations를 로컬에 저장합니다. Fine-tuned 모델은 query의 리뷰별 CLS representation을 각각 캐싱합니다.
+- `cache/biencoder/`: zero-shot catalog embeddings와 fine-tuned Bi-Encoder의 frozen CLS representations를 로컬에 저장합니다. Fine-tuned 모델은 head-only 모드에서만 학습 중 CLS representation을 캐싱합니다. Full Transformer fine-tuning에서는 encoder 가중치가 변경되므로 학습 중 캐시를 사용하지 않고, 학습 후 갱신된 encoder 기준으로 추론 캐시를 생성합니다.
+
+LTR 노트북 설정의 `TRAIN_ENCODER`로 학습 범위를 선택합니다. 기본값 `False`는 기존처럼 projection head만 학습하며, `True`는 Transformer 전체와 projection head를 함께 fine-tuning합니다. Full fine-tuning에서는 `ENCODER_LEARNING_RATE`를 별도로 지정할 수 있습니다.
 - `cache/`는 `.gitignore`에 포함되어 GitHub에 업로드되지 않습니다.
 
 현재 노트북과 Python 모듈은 TF-IDF부터 Bi-Encoder까지의 실험만 유지합니다. CrossEncoder, Late Interaction, ANN 및 multi-stage 관련 코드는 제거했습니다.
