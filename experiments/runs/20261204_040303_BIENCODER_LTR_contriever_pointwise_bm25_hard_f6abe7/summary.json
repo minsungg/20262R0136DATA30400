@@ -1,0 +1,13 @@
+{
+  "run_id": "20261204_040303_BIENCODER_LTR_contriever_pointwise_bm25_hard_f6abe7",
+  "experiment_id": "BIENCODER_LTR",
+  "name": "contriever_pointwise_bm25_hard",
+  "status": "failed",
+  "started_at": "2026-12-04T04:03:03+00:00",
+  "git_commit": "3ebb5ca2c4d10a0118287415b53eb562acdb71c3",
+  "run_dir": "experiments/runs/20261204_040303_BIENCODER_LTR_contriever_pointwise_bm25_hard_f6abe7",
+  "architecture": "biencoder",
+  "training_method": "",
+  "finished_at": "2026-12-04T04:03:27+00:00",
+  "elapsed_sec": 23.54
+}

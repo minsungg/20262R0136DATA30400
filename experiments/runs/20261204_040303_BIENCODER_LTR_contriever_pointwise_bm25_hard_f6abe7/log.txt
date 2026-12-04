@@ -1,0 +1,3 @@
+2026-12-04 04:03:03,871 | INFO | Experiment started | run_id=20261204_040303_BIENCODER_LTR_contriever_pointwise_bm25_hard_f6abe7
+2026-12-04 04:03:03,871 | INFO | Configuration snapshot written
+2026-12-04 04:03:27,407 | INFO | Experiment finished | status=failed | elapsed_sec=23.54
