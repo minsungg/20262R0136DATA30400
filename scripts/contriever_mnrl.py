@@ -21,6 +21,30 @@ NEGATIVE_STRATEGIES = ("in_batch", "bm25_hard")
 LOGIT_SCALE = 20.0
 
 
+def find_latest_ltr_checkpoint(experiment_root="experiments/runs"):
+    """Find the newest complete fine-tuned Contriever checkpoint on disk."""
+    root = Path(experiment_root)
+    candidates = []
+    if root.is_dir():
+        for metadata_path in root.glob("*/checkpoint/training_metadata.json"):
+            checkpoint_dir = metadata_path.parent
+            has_weights = (
+                (checkpoint_dir / "model.safetensors").is_file()
+                or (checkpoint_dir / "pytorch_model.bin").is_file()
+            )
+            if has_weights and (checkpoint_dir / "config.json").is_file():
+                candidates.append(checkpoint_dir)
+    if not candidates:
+        raise FileNotFoundError(
+            f"No complete fine-tuned Contriever checkpoint found under {root.resolve()}. "
+            "Run the fine-tuning cell first, or restore its checkpoint directory."
+        )
+    return max(
+        candidates,
+        key=lambda path: (path / "training_metadata.json").stat().st_mtime,
+    )
+
+
 class ContrieverLTR:
     """Shared-weight Contriever bi-encoder; no projection head is used."""
 
