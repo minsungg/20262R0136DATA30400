@@ -79,38 +79,51 @@ class LateInteractionEmbeddingCache:
 
     @torch.no_grad()
     def get_many(self, texts, batch_size=32, desc=None):
+        """Fetch many token embeddings with batched SQLite reads; return CPU FP16 tensors."""
         hashes = [self._hash(text) for text in texts]
+        unique_hashes = list(dict.fromkeys(hashes))
         found = {}
-        for key in set(hashes):
-            row = self.connection.execute(
-                "SELECT token_count, hidden_dim, embedding FROM embeddings WHERE text_hash=?",
-                (key,),
-            ).fetchone()
-            if row:
-                count, hidden, blob = row
+        for start in range(0, len(unique_hashes), 800):
+            keys = unique_hashes[start:start + 800]
+            placeholders = ",".join("?" for _ in keys)
+            rows = self.connection.execute(
+                f"SELECT text_hash, token_count, hidden_dim, embedding FROM embeddings WHERE text_hash IN ({placeholders})",
+                keys,
+            ).fetchall()
+            for key, count, hidden, blob in rows:
                 array = np.frombuffer(blob, dtype=np.float16).reshape(count, hidden).copy()
-                found[key] = torch.from_numpy(array).to(DEVICE, dtype=torch.float32)
+                found[key] = torch.from_numpy(array)
 
         missing_by_hash = {}
         for value, key in zip(texts, hashes):
             if key not in found:
                 missing_by_hash.setdefault(key, value)
         missing = list(missing_by_hash.items())
-        for start in tqdm(range(0, len(missing), batch_size), desc=desc or "Late Interaction item cache",
-                          unit="batch", disable=(desc is None or not missing)):
+        for start in tqdm(
+            range(0, len(missing), batch_size),
+            desc=desc or "Late Interaction item cache",
+            unit="batch",
+            disable=(desc is None or not missing),
+        ):
             chunk = missing[start:start + batch_size]
             token_vectors = self.model.encode_tokens(
                 [value for _, value in chunk], batch_size=batch_size
             )
+            rows_to_insert = []
             for (key, _), vector in zip(chunk, token_vectors):
                 array = vector.detach().cpu().to(torch.float16).contiguous().numpy()
-                self.connection.execute(
-                    "INSERT OR REPLACE INTO embeddings VALUES (?, ?, ?, ?)",
-                    (key, int(array.shape[0]), int(array.shape[1]),
-                     sqlite3.Binary(array.tobytes())),
-                )
-                found[key] = torch.from_numpy(array.copy()).to(DEVICE, dtype=torch.float32)
+                rows_to_insert.append((
+                    key, int(array.shape[0]), int(array.shape[1]),
+                    sqlite3.Binary(array.tobytes()),
+                ))
+                found[key] = torch.from_numpy(array.copy())
+            self.connection.executemany(
+                "INSERT OR REPLACE INTO embeddings VALUES (?, ?, ?, ?)",
+                rows_to_insert,
+            )
             self.connection.commit()
+
+        self.last_get_many_cache_hit = not missing
         return [found[key] for key in hashes]
 
     def close(self):
@@ -238,74 +251,117 @@ class LateInteractionLTR:
             (query_vectors.shape[0], 0)
         )
 
+    @staticmethod
+    def _maxsim_pair_scores(query_vectors, query_mask, item_vectors, item_mask):
+        """Score aligned query-document pairs: [P,Q,H] x [P,D,H] -> [P]."""
+        similarity = torch.bmm(query_vectors, item_vectors.transpose(1, 2))
+        similarity = similarity.masked_fill(
+            ~item_mask[:, None, :], torch.finfo(similarity.dtype).min
+        )
+        best = similarity.max(dim=-1).values
+        qmask = query_mask.to(best.dtype)
+        scores = (best * qmask).sum(dim=-1) / qmask.sum(dim=-1).clamp_min(1)
+        return scores * LOGIT_SCALE
+
     @torch.no_grad()
-    def score_candidate_groups(self, query_review_groups, candidate_texts,
-                               batch_size=32, cache_dir="cache/lateinteraction",
-                               use_cache=True, pair_chunk_size=DEFAULT_PAIR_CHUNK_SIZE):
+    def score_candidate_groups(
+        self, query_review_groups, candidate_texts, batch_size=32,
+        cache_dir="cache/lateinteraction", use_cache=True,
+        inference_pair_batch_size=64,
+    ):
+        """Batched MaxSim reranking with bulk cache reads and bounded GPU memory."""
         if len(query_review_groups) != len(candidate_texts):
             raise ValueError("query_review_groups and candidate_texts must have equal lengths")
         if any(len(reviews) != 5 for reviews in query_review_groups):
             raise ValueError("Each query must contain exactly five reviews")
+        if batch_size < 1 or inference_pair_batch_size < 1:
+            raise ValueError("batch_size and inference_pair_batch_size must be positive")
+
         self.encoder.eval()
         query_texts = [" [SEP] ".join(reviews) for reviews in query_review_groups]
-        unique_items = list(dict.fromkeys(x for group in candidate_texts for x in group))
-        cache_hit = False
         cache_path = None
+        cache_hit = True
         if use_cache:
             if self._embedding_cache is None:
                 self._embedding_cache = LateInteractionEmbeddingCache(self, cache_dir)
             cache_path = str(self._embedding_cache.db_path)
-            cache_hit = bool(unique_items) and all(
-                self._embedding_cache.connection.execute(
-                    "SELECT 1 FROM embeddings WHERE text_hash=?",
-                    (self._embedding_cache._hash(text),),
-                ).fetchone() is not None
-                for text in unique_items
-            )
 
-        # Stream query batches and candidate-item chunks. Keeping all token
-        # embeddings for the full test set on GPU would require many GB.
         outputs = []
-        item_chunk_size = max(16, pair_chunk_size)
         for qstart in tqdm(
             range(0, len(query_texts), batch_size),
             desc="Late Interaction query scoring",
             unit="batch",
         ):
             qbatch = query_texts[qstart:qstart + batch_size]
+            group_batch = candidate_texts[qstart:qstart + len(qbatch)]
             query_vectors, query_masks = self._encode_padded(qbatch, batch_size=batch_size)
-            for local_index, candidates in enumerate(candidate_texts[qstart:qstart + len(qbatch)]):
-                if not candidates:
-                    outputs.append([])
-                    continue
-                qv = query_vectors[local_index:local_index + 1]
-                qm = query_masks[local_index:local_index + 1]
-                scores = []
-                for start in range(0, len(candidates), item_chunk_size):
-                    chunk_texts = candidates[start:start + item_chunk_size]
-                    if use_cache:
-                        token_list = self._embedding_cache.get_many(
-                            chunk_texts, batch_size=min(batch_size, len(chunk_texts))
-                        )
-                    else:
-                        token_list = self.encode_tokens(
-                            chunk_texts, batch_size=min(batch_size, len(chunk_texts))
-                        )
-                    max_doc = max(x.shape[0] for x in token_list)
-                    docs = torch.zeros((len(token_list), max_doc, self.hidden), device=DEVICE)
-                    masks = torch.zeros((len(token_list), max_doc), dtype=torch.bool, device=DEVICE)
-                    for j, value in enumerate(token_list):
-                        docs[j, :value.shape[0]] = value
-                        masks[j, :value.shape[0]] = True
-                    scores.extend(self._maxsim_scores(
-                        qv, qm, docs, masks, pair_chunk_size=pair_chunk_size
-                    )[0].float().cpu().tolist())
-                outputs.append(scores)
+
+            flat_texts = [text for group in group_batch for text in group]
+            unique_texts = list(dict.fromkeys(flat_texts))
+            if use_cache:
+                unique_vectors = self._embedding_cache.get_many(
+                    unique_texts, batch_size=max(1, batch_size)
+                )
+                cache_hit = cache_hit and self._embedding_cache.last_get_many_cache_hit
+            elif unique_texts:
+                encoded = self.encode_tokens(unique_texts, batch_size=max(1, batch_size))
+                unique_vectors = [
+                    value.detach().cpu().to(torch.float16) for value in encoded
+                ]
+            else:
+                unique_vectors = []
+
+            vector_by_text = dict(zip(unique_texts, unique_vectors))
+            pair_query_indices = []
+            pair_item_vectors = []
+            group_lengths = []
+            for query_index, group in enumerate(group_batch):
+                group_lengths.append(len(group))
+                for text in group:
+                    pair_query_indices.append(query_index)
+                    pair_item_vectors.append(vector_by_text[text])
+
+            if not pair_query_indices:
+                outputs.extend([[] for _ in group_batch])
+                continue
+
+            chunk_scores = []
+            for start in range(0, len(pair_query_indices), inference_pair_batch_size):
+                end = min(start + inference_pair_batch_size, len(pair_query_indices))
+                vectors = pair_item_vectors[start:end]
+                max_doc_tokens = max(value.shape[0] for value in vectors)
+                pair_count = len(vectors)
+
+                docs_cpu = torch.zeros(
+                    (pair_count, max_doc_tokens, self.hidden), dtype=torch.float16
+                )
+                doc_masks_cpu = torch.zeros((pair_count, max_doc_tokens), dtype=torch.bool)
+                for row, value in enumerate(vectors):
+                    token_count = value.shape[0]
+                    docs_cpu[row, :token_count] = value
+                    doc_masks_cpu[row, :token_count] = True
+
+                pair_indices = torch.tensor(
+                    pair_query_indices[start:end], dtype=torch.long, device=DEVICE
+                )
+                qv = query_vectors.index_select(0, pair_indices)
+                qm = query_masks.index_select(0, pair_indices)
+                docs = docs_cpu.to(DEVICE, dtype=qv.dtype, non_blocking=True)
+                doc_masks = doc_masks_cpu.to(DEVICE, non_blocking=True)
+                chunk_scores.append(self._maxsim_pair_scores(qv, qm, docs, doc_masks))
+
+            flat_scores = torch.cat(chunk_scores).float().cpu().tolist()
+            offset = 0
+            for group_length in group_lengths:
+                outputs.append(flat_scores[offset:offset + group_length])
+                offset += group_length
+
         self.last_cache_info = {
-            "item_embedding_cache_hit": cache_hit,
+            "item_embedding_cache_hit": bool(cache_hit and use_cache),
             "item_embedding_cache_path": cache_path,
-            "num_unique_items": len(unique_items),
+            "num_unique_items": len(set(text for group in candidate_texts for text in group)),
             "cache_representation": "variable_length_token_embeddings_fp16",
+            "inference_pair_batch_size": inference_pair_batch_size,
         }
         return outputs
 
