@@ -307,7 +307,10 @@ def train_contriever_ltr(
     amp_enabled = bool(use_amp and DEVICE.type == "cuda")
     amp_dtype = torch.bfloat16 if amp_enabled and torch.cuda.is_bf16_supported() else torch.float16
     scaler_enabled = amp_enabled and amp_dtype == torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=scaler_enabled) if hasattr(torch, "amp") else torch.cuda.amp.GradScaler(enabled=scaler_enabled)
+    try:
+        scaler = torch.amp.GradScaler("cuda", enabled=scaler_enabled)
+    except (AttributeError, TypeError):
+        scaler = torch.cuda.amp.GradScaler(enabled=scaler_enabled)
 
     stats = {
         "num_examples": len(examples), "steps_per_epoch": steps_per_epoch,
