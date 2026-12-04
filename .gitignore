@@ -4,6 +4,7 @@ __pycache__/
 .ipynb_checkpoints/
 
 # Model and embedding artifacts
+experiments/runs/*/checkpoint/
 outputs/
 models/
 cache/
