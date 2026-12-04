@@ -4,7 +4,7 @@
 
 ## 프로젝트 구성
 
-- `main.ipynb`: Setup → TF-IDF → BM25 → Zero-shot Bi-Encoder → Fine-tuned Bi-Encoder → (Late Interaction 추가 예정) → (Multi-stage Pipeline 추가 예정) → Submission
+- `main.ipynb`: Setup → TF-IDF → BM25 → Zero-shot Bi-Encoder → Fine-tuned Bi-Encoder → Fine-tuned Late Interaction → (Multi-stage Pipeline 추가 예정) → Submission
 - `data/`: catalog, train, test 데이터
 - `scripts/`: retrieval 모델, 학습 루프, 평가, 데이터 및 제출 유틸리티
 - `scripts/experiment/`: 실험별 설정·로그·metric·prediction 기록
@@ -17,7 +17,7 @@
 | TF-IDF | 전체 catalog lexical retrieval | 없음 |
 | BM25 | 전체 catalog lexical retrieval | 없음 |
 | Zero-shot Bi-Encoder | pretrained embedding 기반 전체 catalog retrieval | 없음 |
-| Fine-tuned Bi-Encoder | BM25 Top-K 후보를 fine-tuned Contriever로 재정렬 | Full Transformer fine-tuning |
+| Fine-tuned Bi-Encoder | BM25 Top-K 후보를 fine-tuned Contriever로 재정렬 | Full Transformer fine-tuning |\n| Fine-tuned Late Interaction | BM25 Top-K 후보를 token-level MaxSim으로 재정렬 | Full Transformer fine-tuning |
 
 ## Fine-tuned Bi-Encoder
 
