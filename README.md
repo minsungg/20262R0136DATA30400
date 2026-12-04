@@ -34,7 +34,7 @@
 - Notebook controls: `OBJECTIVE`, `NEGATIVE_STRATEGY`, `NEGATIVES_PER_QUERY`, `HARD_NEGATIVE_CANDIDATE_K`, `EPOCHS`, `BATCH_SIZE`, `LEARNING_RATE`.
 - 기본값은 현재 검증된 contrastive baseline을 재현하도록 `OBJECTIVE="multiple_negatives"`, `NEGATIVE_STRATEGY="in_batch"`, 5 epochs, batch size 64, learning rate `3e-5`, max length 512, warmup ratio 6%, AMP, `drop_last=True`입니다.
 - BM25-hard-negative 전략을 선택하면 training split의 BM25 candidate pool을 별도로 생성합니다. Validation candidate pool은 학습 전략과 무관하게 동일하게 유지하여 공정하게 비교합니다.
-- Training은 encoder가 업데이트되므로 embedding cache를 사용하지 않습니다. 학습 완료 후 inference는 query/item embedding을 배치 단위로 인코딩하고 후보 점수를 계산합니다.
+- 학습 중에는 encoder가 매 optimizer step 업데이트되므로 stale embedding cache를 사용하지 않습니다. Transformer forward는 `ENCODE_BATCH_SIZE` 단위로 나눠 activation peak를 제한합니다. 학습 완료 후 encoder/tokenizer checkpoint는 `experiments/runs/<run_id>/checkpoint/`에 저장됩니다. Inference에서는 후보 Item embedding을 FP16 디스크 캐시(`cache/biencoder_ltr/`)에 저장하고 동일 checkpoint 및 텍스트에 대해 Validation/Submission에서 재사용합니다.
 
 ## 추가 예정
 
