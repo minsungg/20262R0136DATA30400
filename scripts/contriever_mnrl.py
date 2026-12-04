@@ -115,7 +115,7 @@ class ContrieverLTR:
     @torch.no_grad()
     def score_candidate_groups(
         self, query_review_groups, candidate_texts, batch_size=256,
-        item_cache_dir=None, cache_key=None,
+        item_cache_dir=None, cache_key=None, item_cache_texts=None,
     ):
         """Score candidate groups; optionally persist unique item embeddings as FP16."""
         if len(query_review_groups) != len(candidate_texts):
@@ -123,7 +123,11 @@ class ContrieverLTR:
         self.encoder.eval()
         query_texts = [" [SEP] ".join(reviews) for reviews in query_review_groups]
         unique_queries = list(dict.fromkeys(query_texts))
-        unique_items = list(dict.fromkeys(item for group in candidate_texts for item in group))
+        candidate_unique_items = list(dict.fromkeys(item for group in candidate_texts for item in group))
+        unique_items = list(dict.fromkeys(item_cache_texts)) if item_cache_texts is not None else candidate_unique_items
+        missing_items = set(candidate_unique_items).difference(unique_items)
+        if missing_items:
+            raise ValueError(f"{len(missing_items)} candidate item texts are missing from item_cache_texts.")
 
         query_vectors = self._encode_inference(
             unique_queries, batch_size, "LTR query encoding"
