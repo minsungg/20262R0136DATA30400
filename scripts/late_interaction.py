@@ -237,52 +237,63 @@ class LateInteractionLTR:
             raise ValueError("Each query must contain exactly five reviews")
         self.encoder.eval()
         query_texts = [" [SEP] ".join(reviews) for reviews in query_review_groups]
-        unique_queries = list(dict.fromkeys(query_texts))
         unique_items = list(dict.fromkeys(x for group in candidate_texts for x in group))
-        query_vectors, query_masks = self._encode_padded(unique_queries, batch_size=batch_size)
-
         cache_hit = False
+        cache_path = None
         if use_cache:
             if self._embedding_cache is None:
                 self._embedding_cache = LateInteractionEmbeddingCache(self, cache_dir)
-            before = self._embedding_cache.connection.execute(
-                "SELECT COUNT(*) FROM embeddings"
-            ).fetchone()[0]
-            item_token_lists = self._embedding_cache.get_many(unique_items, batch_size=batch_size)
-            after = self._embedding_cache.connection.execute(
-                "SELECT COUNT(*) FROM embeddings"
-            ).fetchone()[0]
-            cache_hit = before > 0 and before == after
-        else:
-            item_token_lists = self.encode_tokens(unique_items, batch_size=batch_size)
+            cache_path = str(self._embedding_cache.db_path)
+            cache_hit = bool(unique_items) and all(
+                self._embedding_cache.connection.execute(
+                    "SELECT 1 FROM embeddings WHERE text_hash=?",
+                    (self._embedding_cache._hash(text),),
+                ).fetchone() is not None
+                for text in unique_items
+            )
 
-        item_index = {text: i for i, text in enumerate(unique_items)}
-        query_index = {text: i for i, text in enumerate(unique_queries)}
+        # Stream query batches and candidate-item chunks. Keeping all token
+        # embeddings for the full test set on GPU would require many GB.
         outputs = []
-        for qtext, candidates in zip(query_texts, candidate_texts):
-            if not candidates:
-                outputs.append([])
-                continue
-            qidx = query_index[qtext]
-            qv = query_vectors[qidx:qidx + 1]
-            qm = query_masks[qidx:qidx + 1]
-            scores = []
-            for start in range(0, len(candidates), pair_chunk_size):
-                chunk_texts = candidates[start:start + pair_chunk_size]
-                token_list = [item_token_lists[item_index[t]] for t in chunk_texts]
-                max_doc = max(x.shape[0] for x in token_list)
-                docs = torch.zeros((len(token_list), max_doc, self.hidden), device=DEVICE)
-                masks = torch.zeros((len(token_list), max_doc), dtype=torch.bool, device=DEVICE)
-                for j, value in enumerate(token_list):
-                    docs[j, :value.shape[0]] = value
-                    masks[j, :value.shape[0]] = True
-                scores.extend(self._maxsim_scores(
-                    qv, qm, docs, masks, pair_chunk_size=pair_chunk_size
-                )[0].float().cpu().tolist())
-            outputs.append(scores)
+        item_chunk_size = max(16, pair_chunk_size)
+        for qstart in tqdm(
+            range(0, len(query_texts), batch_size),
+            desc="Late Interaction query scoring",
+            unit="batch",
+        ):
+            qbatch = query_texts[qstart:qstart + batch_size]
+            query_vectors, query_masks = self._encode_padded(qbatch, batch_size=batch_size)
+            for local_index, candidates in enumerate(candidate_texts[qstart:qstart + len(qbatch)]):
+                if not candidates:
+                    outputs.append([])
+                    continue
+                qv = query_vectors[local_index:local_index + 1]
+                qm = query_masks[local_index:local_index + 1]
+                scores = []
+                for start in range(0, len(candidates), item_chunk_size):
+                    chunk_texts = candidates[start:start + item_chunk_size]
+                    if use_cache:
+                        token_list = self._embedding_cache.get_many(
+                            chunk_texts, batch_size=min(batch_size, len(chunk_texts)),
+                            desc="Late Interaction item cache",
+                        )
+                    else:
+                        token_list = self.encode_tokens(
+                            chunk_texts, batch_size=min(batch_size, len(chunk_texts))
+                        )
+                    max_doc = max(x.shape[0] for x in token_list)
+                    docs = torch.zeros((len(token_list), max_doc, self.hidden), device=DEVICE)
+                    masks = torch.zeros((len(token_list), max_doc), dtype=torch.bool, device=DEVICE)
+                    for j, value in enumerate(token_list):
+                        docs[j, :value.shape[0]] = value
+                        masks[j, :value.shape[0]] = True
+                    scores.extend(self._maxsim_scores(
+                        qv, qm, docs, masks, pair_chunk_size=pair_chunk_size
+                    )[0].float().cpu().tolist())
+                outputs.append(scores)
         self.last_cache_info = {
             "item_embedding_cache_hit": cache_hit,
-            "item_embedding_cache_path": str(self._embedding_cache.db_path) if use_cache else None,
+            "item_embedding_cache_path": cache_path,
             "num_unique_items": len(unique_items),
             "cache_representation": "variable_length_token_embeddings_fp16",
         }
