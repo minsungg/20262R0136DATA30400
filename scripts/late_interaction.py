@@ -267,15 +267,15 @@ class LateInteractionLTR:
     def score_candidate_groups(
         self, query_review_groups, candidate_texts, batch_size=32,
         cache_dir="cache/lateinteraction", use_cache=True,
-        inference_pair_batch_size=64,
+        inference_pair_batch_size=64, item_encode_batch_size=32,
     ):
         """Batched MaxSim reranking with bulk cache reads and bounded GPU memory."""
         if len(query_review_groups) != len(candidate_texts):
             raise ValueError("query_review_groups and candidate_texts must have equal lengths")
         if any(len(reviews) != 5 for reviews in query_review_groups):
             raise ValueError("Each query must contain exactly five reviews")
-        if batch_size < 1 or inference_pair_batch_size < 1:
-            raise ValueError("batch_size and inference_pair_batch_size must be positive")
+        if batch_size < 1 or inference_pair_batch_size < 1 or item_encode_batch_size < 1:
+            raise ValueError("batch_size, inference_pair_batch_size and item_encode_batch_size must be positive")
 
         self.encoder.eval()
         query_texts = [" [SEP] ".join(reviews) for reviews in query_review_groups]
@@ -300,11 +300,11 @@ class LateInteractionLTR:
             unique_texts = list(dict.fromkeys(flat_texts))
             if use_cache:
                 unique_vectors = self._embedding_cache.get_many(
-                    unique_texts, batch_size=max(1, batch_size)
+                    unique_texts, batch_size=item_encode_batch_size
                 )
                 cache_hit = cache_hit and self._embedding_cache.last_get_many_cache_hit
             elif unique_texts:
-                encoded = self.encode_tokens(unique_texts, batch_size=max(1, batch_size))
+                encoded = self.encode_tokens(unique_texts, batch_size=item_encode_batch_size)
                 unique_vectors = [
                     value.detach().cpu().to(torch.float16) for value in encoded
                 ]
@@ -362,6 +362,7 @@ class LateInteractionLTR:
             "num_unique_items": len(set(text for group in candidate_texts for text in group)),
             "cache_representation": "variable_length_token_embeddings_fp16",
             "inference_pair_batch_size": inference_pair_batch_size,
+            "item_encode_batch_size": item_encode_batch_size,
         }
         return outputs
 
