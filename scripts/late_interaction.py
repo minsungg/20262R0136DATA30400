@@ -365,11 +365,13 @@ def train_late_interaction_ltr(
             )
             query_texts = [row[1] for row in batch]
             optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=DEVICE.type, dtype=amp_dtype, enabled=amp_enabled):
-                qv, qm = model._encode_padded(query_texts, batch_size=encode_batch_size)
-                dv, dm = model._encode_padded(item_texts, batch_size=encode_batch_size)
-                logits = model._maxsim_scores(qv, qm, dv, dm, pair_chunk_size)
-                loss = _ranking_loss(logits, valid_mask, positive_mask, objective, pointwise_pos_weight)
+            # Explicitly leave inference_mode in case the notebook caller enabled it.
+            with torch.inference_mode(False), torch.enable_grad():
+                with torch.autocast(device_type=DEVICE.type, dtype=amp_dtype, enabled=amp_enabled):
+                    qv, qm = model._encode_padded(query_texts, batch_size=encode_batch_size)
+                    dv, dm = model._encode_padded(item_texts, batch_size=encode_batch_size)
+                    logits = model._maxsim_scores(qv, qm, dv, dm, pair_chunk_size)
+                    loss = _ranking_loss(logits, valid_mask, positive_mask, objective, pointwise_pos_weight)
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
