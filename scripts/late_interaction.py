@@ -78,7 +78,7 @@ class LateInteractionEmbeddingCache:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     @torch.no_grad()
-    def get_many(self, texts, batch_size=32, desc="Late Interaction item cache"):
+    def get_many(self, texts, batch_size=32, desc=None):
         hashes = [self._hash(text) for text in texts]
         found = {}
         for key in set(hashes):
@@ -96,8 +96,8 @@ class LateInteractionEmbeddingCache:
             if key not in found:
                 missing_by_hash.setdefault(key, value)
         missing = list(missing_by_hash.items())
-        for start in tqdm(range(0, len(missing), batch_size), desc=desc, unit="batch",
-                          disable=not missing):
+        for start in tqdm(range(0, len(missing), batch_size), desc=desc or "Late Interaction item cache",
+                          unit="batch", disable=(desc is None or not missing)):
             chunk = missing[start:start + batch_size]
             token_vectors = self.model.encode_tokens(
                 [value for _, value in chunk], batch_size=batch_size
