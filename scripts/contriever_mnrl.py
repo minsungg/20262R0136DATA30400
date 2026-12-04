@@ -1,109 +1,347 @@
-"""Contriever fine-tuning with Multiple Negatives Ranking Loss."""
-import math, random, time
+"""Full-encoder Contriever fine-tuning for pointwise/pairwise/listwise LTR and MNRL."""
+import math
+import random
+import time
+
 import torch
 from torch import nn
-from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
+from transformers import (
+    AutoModel,
+    AutoTokenizer,
+    get_linear_schedule_with_warmup,
+)
 from tqdm.auto import tqdm
+
 from .config import DEVICE
 from .text_utils import get_item_text, get_query_reviews
 
 DEFAULT_MODEL_NAME = "facebook/contriever-msmarco"
+OBJECTIVES = ("pointwise", "pairwise", "listwise", "multiple_negatives")
+NEGATIVE_STRATEGIES = ("in_batch", "bm25_hard")
+LOGIT_SCALE = 20.0
 
-class ContrieverMNRL:
+
+class ContrieverLTR:
+    """Shared-weight Contriever bi-encoder; no projection head is used."""
+
     def __init__(self, model_name=DEFAULT_MODEL_NAME, max_length=512):
         self.model_name = model_name
         self.max_length = int(max_length)
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.encoder = AutoModel.from_pretrained(model_name).to(DEVICE)
+        self.encoder.config.use_cache = False
         self.encoder.gradient_checkpointing_enable()
         self.training_stats = {}
 
     def _encode(self, texts):
-        tokens = self.tokenizer(texts, padding=True, truncation=True, max_length=self.max_length, return_tensors="pt")
+        tokens = self.tokenizer(
+            texts,
+            padding=True,
+            truncation=True,
+            max_length=self.max_length,
+            return_tensors="pt",
+        )
         tokens = {key: value.to(DEVICE) for key, value in tokens.items()}
         output = self.encoder(**tokens)
-        mask = tokens["attention_mask"].unsqueeze(-1).to(output.last_hidden_state.dtype)
-        pooled = (output.last_hidden_state * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
+        mask = tokens["attention_mask"].unsqueeze(-1).to(
+            output.last_hidden_state.dtype
+        )
+        pooled = (
+            (output.last_hidden_state * mask).sum(dim=1)
+            / mask.sum(dim=1).clamp_min(1)
+        )
         return nn.functional.normalize(pooled, p=2, dim=-1)
 
     @torch.no_grad()
-    def score_candidate_groups(self, query_review_groups, candidate_texts, batch_size=128):
+    def score_candidate_groups(
+        self, query_review_groups, candidate_texts, batch_size=256
+    ):
+        """Encode each joined five-review query and each unique item once."""
+        if len(query_review_groups) != len(candidate_texts):
+            raise ValueError(
+                "query_review_groups and candidate_texts must have equal lengths"
+            )
         self.encoder.eval()
         query_texts = [" [SEP] ".join(reviews) for reviews in query_review_groups]
         unique_queries = list(dict.fromkeys(query_texts))
-        unique_items = list(dict.fromkeys(item for group in candidate_texts for item in group))
+        unique_items = list(dict.fromkeys(
+            item for group in candidate_texts for item in group
+        ))
+
         def encode_chunks(texts, label):
             vectors = []
-            for start in tqdm(range(0, len(texts), batch_size), desc=label):
-                vectors.append(self._encode(texts[start:start + batch_size]).float())
-            return torch.cat(vectors, dim=0) if vectors else torch.empty((0, self.encoder.config.hidden_size), device=DEVICE)
-        qvec = encode_chunks(unique_queries, "MNRL query encoding")
-        ivec = encode_chunks(unique_items, "MNRL item encoding")
-        qmap = {text: i for i, text in enumerate(unique_queries)}
-        imap = {text: i for i, text in enumerate(unique_items)}
+            for start in tqdm(
+                range(0, len(texts), batch_size),
+                desc=label,
+                unit="batch",
+            ):
+                vectors.append(
+                    self._encode(texts[start : start + batch_size]).float()
+                )
+            if not vectors:
+                return torch.empty(
+                    (0, self.encoder.config.hidden_size), device=DEVICE
+                )
+            return torch.cat(vectors, dim=0)
+
+        query_vectors = encode_chunks(unique_queries, "LTR query encoding")
+        item_vectors = encode_chunks(unique_items, "LTR item encoding")
+        query_index = {text: i for i, text in enumerate(unique_queries)}
+        item_index = {text: i for i, text in enumerate(unique_items)}
+
         outputs = []
         for query_text, candidates in zip(query_texts, candidate_texts):
             if not candidates:
                 outputs.append([])
                 continue
-            indices = torch.tensor([imap[text] for text in candidates], device=DEVICE)
-            scores = ivec.index_select(0, indices) @ qvec[qmap[query_text]]
+            indices = torch.tensor(
+                [item_index[text] for text in candidates],
+                dtype=torch.long,
+                device=DEVICE,
+            )
+            scores = item_vectors.index_select(0, indices) @ query_vectors[
+                query_index[query_text]
+            ]
             outputs.append(scores.float().cpu().tolist())
         return outputs
 
-def _mnrl_loss(logits, query_positive_ids, candidate_item_ids):
-    positive_mask = torch.tensor(
-        [[gold_id == candidate_id for candidate_id in candidate_item_ids]
-         for gold_id in query_positive_ids],
-        dtype=torch.bool,
-        device=logits.device,
-    )
-    numerator = torch.logsumexp(
-        logits.masked_fill(~positive_mask, float("-inf")), dim=1
-    )
-    denominator = torch.logsumexp(logits, dim=1)
-    return (denominator - numerator).mean()
 
-def train_contriever_mnrl(train_queries, catalog, epochs=3, batch_size=64, learning_rate=2e-5, max_length=512, warmup_ratio=0.06, use_amp=True, drop_last=True, seed=42, model_name=DEFAULT_MODEL_NAME):
+def _build_batch_candidates(
+    batch, lookup, negative_strategy, hard_negative_candidates,
+    negatives_per_query, rng,
+):
+    positive_ids = [row[2] for row in batch]
+    if negative_strategy == "in_batch":
+        candidate_ids = list(dict.fromkeys(positive_ids))
+        row_candidates = [candidate_ids for _ in batch]
+    else:
+        row_candidates = []
+        for query_id, _, positive_id in batch:
+            pool = list(dict.fromkeys(
+                item_id
+                for item_id in hard_negative_candidates.get(query_id, [])
+                if item_id != positive_id and item_id in lookup
+            ))
+            if not pool:
+                raise ValueError(
+                    f"No BM25 hard negatives found for query {query_id}. "
+                    "Increase HARD_NEGATIVE_CANDIDATE_K or inspect the BM25 pool."
+                )
+            selected = rng.sample(pool, min(negatives_per_query, len(pool)))
+            row_candidates.append([positive_id, *selected])
+        candidate_ids = list(dict.fromkeys(
+            item_id for group in row_candidates for item_id in group
+        ))
+
+    candidate_index = {item_id: i for i, item_id in enumerate(candidate_ids)}
+    valid_mask = torch.zeros(
+        (len(batch), len(candidate_ids)), dtype=torch.bool, device=DEVICE
+    )
+    positive_mask = torch.zeros_like(valid_mask)
+    for row_index, (row, allowed_ids) in enumerate(zip(batch, row_candidates)):
+        positive_id = row[2]
+        for item_id in allowed_ids:
+            col = candidate_index[item_id]
+            valid_mask[row_index, col] = True
+            if item_id == positive_id:
+                positive_mask[row_index, col] = True
+
+    item_texts = [lookup[item_id] for item_id in candidate_ids]
+    return candidate_ids, item_texts, valid_mask, positive_mask
+
+
+def _ranking_loss(logits, valid_mask, positive_mask, objective):
+    """Multi-positive-aware pointwise, pairwise, listwise, or MNRL loss."""
+    if objective == "pointwise":
+        selected_logits = logits[valid_mask]
+        selected_labels = positive_mask[valid_mask].to(logits.dtype)
+        return nn.functional.binary_cross_entropy_with_logits(
+            selected_logits, selected_labels
+        )
+
+    row_losses = []
+    for row_index in range(logits.shape[0]):
+        valid = valid_mask[row_index]
+        positive = positive_mask[row_index] & valid
+        negative = valid & ~positive
+        positive_scores = logits[row_index][positive]
+        negative_scores = logits[row_index][negative]
+
+        if positive_scores.numel() == 0:
+            raise RuntimeError("A training query has no positive candidate.")
+
+        if objective == "pairwise":
+            if negative_scores.numel() == 0:
+                continue
+            differences = (
+                negative_scores.unsqueeze(0)
+                - positive_scores.unsqueeze(1)
+            )
+            row_losses.append(nn.functional.softplus(differences).mean())
+        elif objective in ("listwise", "multiple_negatives"):
+            denominator = torch.logsumexp(logits[row_index][valid], dim=0)
+            numerator = torch.logsumexp(positive_scores, dim=0)
+            row_losses.append(denominator - numerator)
+        else:
+            raise ValueError(f"Unsupported objective: {objective}")
+
+    if not row_losses:
+        return logits.sum() * 0.0
+    return torch.stack(row_losses).mean()
+
+
+def train_contriever_ltr(
+    train_queries,
+    catalog,
+    objective="multiple_negatives",
+    negative_strategy="in_batch",
+    hard_negative_candidates=None,
+    negatives_per_query=4,
+    epochs=5,
+    batch_size=64,
+    learning_rate=3e-5,
+    max_length=512,
+    warmup_ratio=0.06,
+    use_amp=True,
+    drop_last=True,
+    seed=42,
+    model_name=DEFAULT_MODEL_NAME,
+):
+    """Fine-tune the complete Contriever encoder with configurable objectives.
+
+    negative_strategy='in_batch' uses the other positive items in each batch.
+    negative_strategy='bm25_hard' samples negatives from precomputed BM25 pools.
+    """
+    if objective not in OBJECTIVES:
+        raise ValueError(f"objective must be one of {OBJECTIVES}, got {objective!r}")
+    if negative_strategy not in NEGATIVE_STRATEGIES:
+        raise ValueError(
+            f"negative_strategy must be one of {NEGATIVE_STRATEGIES}, "
+            f"got {negative_strategy!r}"
+        )
+    if negative_strategy == "bm25_hard" and hard_negative_candidates is None:
+        raise ValueError(
+            "hard_negative_candidates is required for bm25_hard training."
+        )
+    if negatives_per_query < 1:
+        raise ValueError("negatives_per_query must be positive.")
+
     lookup = {item["item_id"]: get_item_text(item) for item in catalog}
-    examples = [(get_query_reviews(q), q["item_id"], lookup[q["item_id"]]) for q in train_queries if q["item_id"] in lookup]
-    if len(examples) < batch_size:
-        raise ValueError(f"Need at least one full batch of {batch_size}; got {len(examples)} examples.")
-    steps_per_epoch = len(examples) // batch_size if drop_last else math.ceil(len(examples) / batch_size)
+    examples = [
+        (
+            query["query_id"],
+            " [SEP] ".join(get_query_reviews(query)),
+            query["item_id"],
+        )
+        for query in train_queries
+        if query["item_id"] in lookup
+    ]
+    if not examples:
+        raise ValueError("No valid training examples were created.")
+
+    steps_per_epoch = (
+        len(examples) // batch_size
+        if drop_last
+        else math.ceil(len(examples) / batch_size)
+    )
+    if steps_per_epoch < 1:
+        raise ValueError(
+            f"Need at least one batch of size {batch_size}; got {len(examples)}."
+        )
     total_steps = steps_per_epoch * epochs
     warmup_steps = math.ceil(total_steps * warmup_ratio)
-    model = ContrieverMNRL(model_name, max_length)
+
+    model = ContrieverLTR(model_name=model_name, max_length=max_length)
     optimizer = torch.optim.AdamW(model.encoder.parameters(), lr=learning_rate)
-    scheduler = get_linear_schedule_with_warmup(optimizer, warmup_steps, total_steps)
+    scheduler = get_linear_schedule_with_warmup(
+        optimizer, warmup_steps, total_steps
+    )
+
     amp_enabled = bool(use_amp and DEVICE.type == "cuda")
-    amp_dtype = torch.bfloat16 if amp_enabled and torch.cuda.is_bf16_supported() else torch.float16
-    scaler = torch.cuda.amp.GradScaler(enabled=amp_enabled and amp_dtype == torch.float16)
-    stats = {"num_examples": len(examples), "steps_per_epoch": steps_per_epoch, "total_steps": total_steps, "warmup_steps": warmup_steps, "learning_rate": learning_rate, "batch_size": batch_size, "epochs": epochs, "max_length": max_length, "warmup_ratio": warmup_ratio, "amp_enabled": amp_enabled, "amp_dtype": str(amp_dtype) if amp_enabled else None, "drop_last": drop_last, "model_name": model_name}
+    amp_dtype = (
+        torch.bfloat16
+        if amp_enabled and torch.cuda.is_bf16_supported()
+        else torch.float16
+    )
+    scaler_enabled = amp_enabled and amp_dtype == torch.float16
+    try:
+        scaler = torch.amp.GradScaler("cuda", enabled=scaler_enabled)
+    except (AttributeError, TypeError):
+        scaler = torch.cuda.amp.GradScaler(enabled=scaler_enabled)
+
+    stats = {
+        "num_examples": len(examples),
+        "steps_per_epoch": steps_per_epoch,
+        "total_steps": total_steps,
+        "warmup_steps": warmup_steps,
+        "learning_rate": learning_rate,
+        "batch_size": batch_size,
+        "epochs": epochs,
+        "max_length": max_length,
+        "warmup_ratio": warmup_ratio,
+        "amp_enabled": amp_enabled,
+        "amp_dtype": str(amp_dtype) if amp_enabled else None,
+        "drop_last": drop_last,
+        "model_name": model_name,
+        "objective": objective,
+        "negative_strategy": negative_strategy,
+        "negatives_per_query": (
+            negatives_per_query if negative_strategy == "bm25_hard" else None
+        ),
+        "logit_scale": LOGIT_SCALE,
+        "encoder_training": "full_finetuning_no_projection_head",
+    }
+
     started = time.perf_counter()
     for epoch in range(epochs):
-        random.Random(seed + epoch).shuffle(examples)
+        epoch_examples = list(examples)
+        random.Random(seed + epoch).shuffle(epoch_examples)
+        rng = random.Random(seed + 10_000 + epoch)
         model.encoder.train()
-        progress = tqdm(range(0, len(examples), batch_size), desc=f"MNRL epoch {epoch + 1}/{epochs}")
-        for start in progress:
-            batch = examples[start:start + batch_size]
+        progress = tqdm(
+            range(steps_per_epoch),
+            desc=f"{objective}/{negative_strategy} epoch {epoch + 1}/{epochs}",
+            unit="step",
+        )
+
+        for step in progress:
+            start = step * batch_size
+            batch = epoch_examples[start : start + batch_size]
             if drop_last and len(batch) < batch_size:
                 continue
-            query_texts = [" [SEP] ".join(row[0]) for row in batch]
-            positive_ids = [row[1] for row in batch]
-            item_text_by_id = {row[1]: row[2] for row in batch}
-            unique_positive_ids = list(dict.fromkeys(positive_ids))
-            item_texts = [item_text_by_id[item_id] for item_id in unique_positive_ids]
-            with torch.autocast(device_type=DEVICE.type, dtype=amp_dtype, enabled=amp_enabled):
+
+            query_texts = [row[1] for row in batch]
+            _, item_texts, valid_mask, positive_mask = _build_batch_candidates(
+                batch=batch,
+                lookup=lookup,
+                negative_strategy=negative_strategy,
+                hard_negative_candidates=hard_negative_candidates or {},
+                negatives_per_query=negatives_per_query,
+                rng=rng,
+            )
+
+            with torch.autocast(
+                device_type=DEVICE.type,
+                dtype=amp_dtype,
+                enabled=amp_enabled,
+            ):
                 query_vectors = model._encode(query_texts)
                 item_vectors = model._encode(item_texts)
-                logits = (query_vectors @ item_vectors.T) * 20.0
-                loss = _mnrl_loss(logits, positive_ids, unique_positive_ids)
+                logits = (query_vectors @ item_vectors.T) * LOGIT_SCALE
+                loss = _ranking_loss(
+                    logits, valid_mask, positive_mask, objective
+                )
+
             optimizer.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
             scheduler.step()
-            progress.set_postfix(loss=f"{loss.item():.4f}", lr=f"{scheduler.get_last_lr()[0]:.2e}")
+            progress.set_postfix(
+                loss=f"{loss.item():.4f}",
+                lr=f"{scheduler.get_last_lr()[0]:.2e}",
+            )
+
     stats["training_time_sec"] = round(time.perf_counter() - started, 3)
     model.encoder.gradient_checkpointing_disable()
     model.encoder.eval()
