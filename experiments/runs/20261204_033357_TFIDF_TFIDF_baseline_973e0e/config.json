@@ -1,0 +1,21 @@
+{
+  "experiment_id": "TFIDF",
+  "name": "TFIDF_baseline",
+  "architecture": "sparse_retrieval",
+  "training_method": "none",
+  "retriever": "TF-IDF",
+  "query_representation": "top_n_of_five_independent_review_scores",
+  "aggregation_top_n": 1,
+  "max_features": null,
+  "ngram_range": [
+    1,
+    2
+  ],
+  "top_k": 10,
+  "evaluation_split": "validation",
+  "num_catalog_items": 50000,
+  "num_validation_queries": 2000,
+  "run_id": "20261204_033357_TFIDF_TFIDF_baseline_973e0e",
+  "git_commit": "b84154d2faa96849029167f29844dc909523f9f4",
+  "started_at": "2026-12-04T03:33:57+00:00"
+}

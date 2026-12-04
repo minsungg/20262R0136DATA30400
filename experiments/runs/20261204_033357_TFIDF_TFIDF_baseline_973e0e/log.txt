@@ -1,0 +1,9 @@
+2026-12-04 03:33:57,988 | INFO | Experiment started | run_id=20261204_033357_TFIDF_TFIDF_baseline_973e0e
+2026-12-04 03:33:57,989 | INFO | Configuration snapshot written
+2026-12-04 03:33:57,989 | INFO | Building TF-IDF index
+2026-12-04 03:34:04,982 | INFO | TF-IDF index built in 6.992 sec
+2026-12-04 03:34:04,983 | INFO | Retrieving validation candidates
+2026-12-04 03:34:22,413 | INFO | Metrics: {'Recall@10': 0.198, 'n_queries': 2000, 'index_build_time_sec': 6.992, 'inference_time_sec': 17.423, 'inference_time_per_query_sec': 0.008712}
+2026-12-04 03:34:22,439 | INFO | Predictions saved: experiments/runs/20261204_033357_TFIDF_TFIDF_baseline_973e0e/predictions.csv
+2026-12-04 03:34:22,440 | INFO | TF-IDF experiment complete: {'Recall@10': 0.198, 'n_queries': 2000, 'index_build_time_sec': 6.992, 'inference_time_sec': 17.423, 'inference_time_per_query_sec': 0.008712}
+2026-12-04 03:34:22,440 | INFO | Experiment finished | status=completed | elapsed_sec=24.457

@@ -206,4 +206,3 @@ def run_bm25_experiment(
         run.logger.info("BM25 experiment complete: %s", metrics)
 
     return predictions, metrics, retriever
-\n

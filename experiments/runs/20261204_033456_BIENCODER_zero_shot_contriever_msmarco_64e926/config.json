@@ -1,0 +1,23 @@
+{
+  "experiment_id": "BIENCODER",
+  "name": "zero_shot_contriever_msmarco",
+  "architecture": "biencoder",
+  "training_method": "none",
+  "candidate_generation": "full_catalog",
+  "query_aggregation": "top_n_review_mean_similarity",
+  "aggregation_top_n": 1,
+  "model_name": "facebook/contriever-msmarco",
+  "pooling": "mean",
+  "max_seq_length": 256,
+  "embedding_batch_size": 64,
+  "retrieval_chunk_size": 1000,
+  "top_k": 10,
+  "use_embedding_cache": true,
+  "cache_dir": "cache/biencoder",
+  "evaluation_split": "validation",
+  "num_catalog_items": 50000,
+  "num_validation_queries": 2000,
+  "run_id": "20261204_033456_BIENCODER_zero_shot_contriever_msmarco_64e926",
+  "git_commit": "b84154d2faa96849029167f29844dc909523f9f4",
+  "started_at": "2026-12-04T03:34:56+00:00"
+}
