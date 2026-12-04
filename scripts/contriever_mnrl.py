@@ -356,7 +356,6 @@ def train_contriever_ltr(
     model.encoder.eval()
     model.training_stats = stats
     if checkpoint_dir is not None:
-        model.save_checkpoint(checkpoint_dir)
         stats["checkpoint_dir"] = str(checkpoint_dir)
         model.training_stats = stats
         model.save_checkpoint(checkpoint_dir)
