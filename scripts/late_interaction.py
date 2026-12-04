@@ -204,7 +204,18 @@ class LateInteractionLTR:
                 torch.empty((0, 0, self.hidden), device=DEVICE),
                 torch.empty((0, 0), dtype=torch.bool, device=DEVICE),
             )
-        return torch.cat(vectors), torch.cat(masks)
+        # Each tokenizer chunk may have a different local padded length.
+        # Pad chunk outputs to a common length before concatenating them.
+        max_tokens = max(value.shape[1] for value in vectors)
+        padded_vectors = [
+            nn.functional.pad(value, (0, 0, 0, max_tokens - value.shape[1]))
+            for value in vectors
+        ]
+        padded_masks = [
+            nn.functional.pad(mask, (0, max_tokens - mask.shape[1]), value=False)
+            for mask in masks
+        ]
+        return torch.cat(padded_vectors), torch.cat(padded_masks)
 
     @staticmethod
     def _maxsim_scores(query_vectors, query_mask, item_vectors, item_mask,
@@ -274,8 +285,7 @@ class LateInteractionLTR:
                     chunk_texts = candidates[start:start + item_chunk_size]
                     if use_cache:
                         token_list = self._embedding_cache.get_many(
-                            chunk_texts, batch_size=min(batch_size, len(chunk_texts)),
-                            desc="Late Interaction item cache",
+                            chunk_texts, batch_size=min(batch_size, len(chunk_texts))
                         )
                     else:
                         token_list = self.encode_tokens(
