@@ -1,9 +1,0 @@
-2026-12-03 10:50:25,832 | INFO | Experiment started | run_id=20261203_105025_BM25_BM25_lucene_baseline_7fcacd
-2026-12-03 10:50:25,833 | INFO | Configuration snapshot written
-2026-12-03 10:50:25,833 | INFO | Building BM25 index (method=lucene, k1=1.5, b=0.75)
-2026-12-03 10:50:28,924 | INFO | BM25 index built in 3.090 sec
-2026-12-03 10:50:28,925 | INFO | Retrieving validation candidates
-2026-12-03 10:50:37,408 | INFO | Metrics: {'Recall@10': 0.231, 'n_queries': 2000, 'index_build_time_sec': 3.09, 'inference_time_sec': 8.476, 'inference_time_per_query_sec': 0.004238}
-2026-12-03 10:50:37,432 | INFO | Predictions saved: experiments/runs/20261203_105025_BM25_BM25_lucene_baseline_7fcacd/predictions.csv
-2026-12-03 10:50:37,433 | INFO | BM25 experiment complete: {'Recall@10': 0.231, 'n_queries': 2000, 'index_build_time_sec': 3.09, 'inference_time_sec': 8.476, 'inference_time_per_query_sec': 0.004238}
-2026-12-03 10:50:37,433 | INFO | Experiment finished | status=completed | elapsed_sec=11.605

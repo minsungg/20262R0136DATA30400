@@ -1,9 +1,0 @@
-2026-11-29 06:00:43,813 | INFO | Experiment started | run_id=20261129_060043_BM25_BM25_baseline_7f828c
-2026-11-29 06:00:43,814 | INFO | Configuration snapshot written
-2026-11-29 06:00:43,814 | INFO | Building BM25 index
-2026-11-29 06:00:47,230 | INFO | BM25 index built in 3.415 sec
-2026-11-29 06:00:47,231 | INFO | Retrieving validation candidates
-2026-11-29 06:00:50,869 | INFO | Metrics: {'Recall@10': 0.2625, 'n_queries': 2000, 'index_build_time_sec': 3.415, 'inference_time_sec': 3.632, 'inference_time_per_query_sec': 0.001816}
-2026-11-29 06:00:50,892 | INFO | Predictions saved: experiments/runs/20261129_060043_BM25_BM25_baseline_7f828c/predictions.csv
-2026-11-29 06:00:50,892 | INFO | BM25 experiment complete: {'Recall@10': 0.2625, 'n_queries': 2000, 'index_build_time_sec': 3.415, 'inference_time_sec': 3.632, 'inference_time_per_query_sec': 0.001816}
-2026-11-29 06:00:50,893 | INFO | Experiment finished | status=completed | elapsed_sec=7.084
