@@ -218,7 +218,7 @@ class PretrainedCrossEncoder:
     @torch.no_grad()
     def rerank(self, queries, candidate_map, catalog_by_id, top_k=10):
         predictions, score_map = {}, {}
-        for query in tqdm(queries, desc="Cross-Encoder reranking"):
+        for query in tqdm(queries, desc="Cross-Encoder reranking", leave=False):
             qid = query["query_id"]
             candidates = candidate_map.get(qid, [])
             if not candidates:
