@@ -63,7 +63,9 @@ The pipeline has a strict two-stage structure:
 
 The existing Bi-Encoder LTR training function already saves its Transformer weights, tokenizer, and `training_metadata.json` under `experiments/runs/<run_id>/checkpoint/`. The Multi-stage notebook cell can use the current `BEST_LTR_CHECKPOINT` or discover the latest complete checkpoint with `find_latest_ltr_checkpoint()`. The fine-tuned Bi-Encoder candidate path uses the same joined-five-reviews representation and mean pooling used during its training; the pretrained path retains independent review encoding.
 
-Notebook controls include `HYBRID_BIENCODER_SOURCE`, `HYBRID_BIENCODER_MODEL_KEY`, `HYBRID_BIENCODER_CHECKPOINT`, BM25/Dense/Fusion candidate budgets, RRF alpha, Cross-Encoder epochs, learning rate, batch size, max length, and negatives per query. Dense item embeddings are cached locally under `cache/multistage_dense/`.
+Notebook controls include `HYBRID_BIENCODER_SOURCE`, `HYBRID_BIENCODER_MODEL_KEY`, `HYBRID_BIENCODER_CHECKPOINT`, BM25/Dense/Fusion candidate budgets, RRF alpha, Cross-Encoder epochs, learning rate, batch size, max length, negatives per query, and the hard-negative fraction. Dense item embeddings are cached locally under `cache/multistage_dense/`; the cache fingerprint includes the actual fine-tuned checkpoint files and tokenizer/config metadata. Catalog embeddings remain on CPU and full-catalog scoring is performed in bounded chunks to reduce GPU memory pressure. Cross-Encoder reranking also tokenizes and scores candidate pairs in batches instead of materializing the full pair list.
+
+Cross-Encoder training mixes high-ranked hard negatives with randomly sampled lower-ranked candidates. The BCE positive weight is computed from the actual positive/negative pair counts. Validation metrics include an RRF-alpha sweep (0.0 through 1.0) so candidate-generation weights can be compared without retraining the Cross-Encoder. Checkpoint metadata records the candidate-generation configuration; submission refuses to silently load a checkpoint trained with incompatible Bi-Encoder or candidate settings.
 
 ## Experiment tracking
 
