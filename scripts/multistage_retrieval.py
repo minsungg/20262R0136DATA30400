@@ -586,6 +586,7 @@ def run_multistage_experiment(
     cross_encoder_warmup_ratio=0.06, cross_encoder_negatives_per_query=16,
     cross_encoder_use_amp=True, inference_batch_size=64, final_k=10,
     cache_dir="cache/multistage_dense", hard_negative_fraction=0.5,
+    bm25_metadata=None,
 ):
     """Generate train/validation candidates, train CE, and evaluate its best checkpoint."""
     all_queries = list(train_queries) + list(validation_queries)
@@ -625,6 +626,7 @@ def run_multistage_experiment(
             "bm25_k": bm25_k, "dense_k": dense_k, "fusion_k": fusion_k,
             "rrf_alpha": rrf_alpha, "dense_max_length": dense_max_length,
             "dense_aggregation_top_n": dense_aggregation_top_n,
+            "bm25_config": bm25_metadata or {},
         },
     )
     alpha_values = [0.0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0]
