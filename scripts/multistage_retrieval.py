@@ -104,7 +104,8 @@ class DenseCandidateRetriever:
                 p for p in checkpoint_path.rglob("*")
                 if p.is_file() and (
                     p.name in {"config.json", "training_metadata.json", "tokenizer.json",
-                               "tokenizer_config.json", "special_tokens_map.json"}
+                               "tokenizer_config.json", "special_tokens_map.json",
+                               "vocab.txt", "vocab.json", "merges.txt", "spiece.model"}
                     or p.suffix in {".safetensors", ".bin"}
                 )
             ):
