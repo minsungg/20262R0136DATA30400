@@ -97,11 +97,30 @@ class DenseCandidateRetriever:
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
         self.encoder = AutoModel.from_pretrained(self.model_name).to(self.device).eval()
 
+        checkpoint_fingerprint = None
+        if source == "fine_tuned":
+            checkpoint_digest = hashlib.sha256()
+            for weight_path in sorted(
+                p for p in checkpoint_path.rglob("*")
+                if p.is_file() and (
+                    p.name in {"config.json", "training_metadata.json", "tokenizer.json",
+                               "tokenizer_config.json", "special_tokens_map.json"}
+                    or p.suffix in {".safetensors", ".bin"}
+                )
+            ):
+                checkpoint_digest.update(str(weight_path.relative_to(checkpoint_path)).encode())
+                with weight_path.open("rb") as handle:
+                    for block in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+                        checkpoint_digest.update(block)
+            checkpoint_fingerprint = checkpoint_digest.hexdigest()
+
         digest = hashlib.sha256()
         settings = {
             "source": source, "model_name": self.model_name,
-            "checkpoint_path": self.checkpoint_path, "pooling": self.pooling,
-            "query_mode": self.query_mode, "max_length": self.max_length,
+            "checkpoint_path": self.checkpoint_path,
+            "checkpoint_fingerprint": checkpoint_fingerprint,
+            "pooling": self.pooling, "query_mode": self.query_mode,
+            "max_length": self.max_length,
             "aggregation_top_n": self.aggregation_top_n,
             "catalog_ids": [str(x) for x in self.ids],
         }
@@ -147,7 +166,7 @@ class DenseCandidateRetriever:
                 ):
                     self.cache_info["cache_hit"] = True
                     print(f"Loaded dense candidate cache: {self.cache_path}")
-                    return torch.from_numpy(np.array(arr, dtype=np.float32, copy=True)).to(self.device)
+                    return torch.from_numpy(np.array(arr, dtype=np.float16, copy=True))
             except (OSError, ValueError, json.JSONDecodeError):
                 pass
 
@@ -166,7 +185,7 @@ class DenseCandidateRetriever:
             "max_length": self.max_length, "num_items": len(self.ids),
             "dtype": "float16",
         }, indent=2), encoding="utf-8")
-        return vectors
+        return torch.from_numpy(vectors.cpu().numpy().astype(np.float16, copy=True))
 
     @torch.no_grad()
     def retrieve(self, queries, top_k=500, chunk_size=8):
@@ -180,16 +199,40 @@ class DenseCandidateRetriever:
             if self.query_mode == "joined":
                 query_texts = [query_text(q) for q in batch_queries]
                 qvec = self._encode(query_texts, "Joined query encoding")
-                scores = qvec @ self.item_embeddings.T
             else:
                 review_texts = [review for q in batch_queries for review in get_query_reviews(q)]
                 qvec = self._encode(review_texts, "Review query encoding")
                 qvec = qvec.view(len(batch_queries), 5, -1)
-                review_scores = torch.einsum("qrd,nd->qrn", qvec, self.item_embeddings)
-                scores = torch.topk(
-                    review_scores, k=self.aggregation_top_n, dim=1
-                ).values.mean(1)
-            values, indices = torch.topk(scores, k=top_k, dim=1)
+
+            # Keep the catalog matrix on CPU and score it in bounded chunks.
+            # This avoids copying the full catalog embedding matrix to GPU.
+            best_scores = torch.full(
+                (len(batch_queries), top_k), -torch.inf, device=self.device
+            )
+            best_indices = torch.full(
+                (len(batch_queries), top_k), -1, dtype=torch.long, device=self.device
+            )
+            catalog_chunk_size = max(1024, min(16384, 2_000_000 // max(1, len(batch_queries))))
+            for item_start in range(0, len(self.ids), catalog_chunk_size):
+                item_end = min(item_start + catalog_chunk_size, len(self.ids))
+                item_vectors = self.item_embeddings[item_start:item_end].to(
+                    self.device, dtype=torch.float32, non_blocking=True
+                )
+                if self.query_mode == "joined":
+                    chunk_scores = qvec @ item_vectors.T
+                else:
+                    review_scores = torch.einsum("qrd,nd->qrn", qvec, item_vectors)
+                    chunk_scores = torch.topk(
+                        review_scores, k=self.aggregation_top_n, dim=1
+                    ).values.mean(1)
+                chunk_k = min(top_k, item_end - item_start)
+                chunk_values, chunk_indices = torch.topk(chunk_scores, k=chunk_k, dim=1)
+                chunk_indices = chunk_indices + item_start
+                merged_scores = torch.cat([best_scores, chunk_values], dim=1)
+                merged_indices = torch.cat([best_indices, chunk_indices], dim=1)
+                best_scores, keep = torch.topk(merged_scores, k=top_k, dim=1)
+                best_indices = merged_indices.gather(1, keep)
+            values, indices = best_scores, best_indices
             for offset, (idx, val) in enumerate(zip(indices.cpu().tolist(), values.float().cpu().tolist())):
                 qid = batch_queries[offset]["query_id"]
                 output[qid] = [self.ids[i] for i in idx]
@@ -246,24 +289,37 @@ def build_candidate_maps(
     }
 
 
-def _training_examples(queries, candidate_map, catalog_by_id, negatives_per_query, seed):
+def _training_examples(
+    queries, candidate_map, catalog_by_id, negatives_per_query, seed,
+    hard_negative_fraction=0.5,
+):
+    if not 0.0 <= hard_negative_fraction <= 1.0:
+        raise ValueError("hard_negative_fraction must be in [0, 1].")
     examples = []
     skipped = 0
+    rng = random.Random(seed)
     for query in queries:
         qid, positive_id = query["query_id"], query["item_id"]
         if positive_id not in catalog_by_id:
             skipped += 1
             continue
-        candidates = list(candidate_map.get(qid, []))
-        negatives = [x for x in candidates if x != positive_id]
-        # Always train on the gold item, even when candidate generation missed it.
-        # Fused candidates are already rank-ordered; take the strongest negatives first.
-        negatives = negatives[:negatives_per_query]
+        candidates = [
+            item_id for item_id in candidate_map.get(qid, [])
+            if item_id != positive_id and item_id in catalog_by_id
+        ]
+        hard_count = min(
+            len(candidates), int(round(negatives_per_query * hard_negative_fraction))
+        )
+        hard = candidates[:hard_count]
+        remaining = candidates[hard_count:]
+        random_count = min(negatives_per_query - len(hard), len(remaining))
+        random_negs = rng.sample(remaining, random_count) if random_count else []
+        negatives = hard + random_negs
         qtext = query_text(query)
         examples.append((qtext, get_item_text(catalog_by_id[positive_id]), 1.0))
         examples.extend(
             (qtext, get_item_text(catalog_by_id[item_id]), 0.0)
-            for item_id in negatives if item_id in catalog_by_id
+            for item_id in negatives
         )
     if not examples:
         raise ValueError("No Cross-Encoder training pairs were generated.")
@@ -310,34 +366,55 @@ class CrossEncoderLTR:
 
     @torch.no_grad()
     def rerank(self, queries, candidate_map, catalog_by_id, top_k=10, batch_size=32):
+        if top_k < 1 or batch_size < 1:
+            raise ValueError("top_k and batch_size must be positive.")
         self.model.eval()
-        pairs, owners = [], []
-        for query in queries:
-            qid = query["query_id"]
-            for item_id in candidate_map.get(qid, []):
-                if item_id in catalog_by_id:
-                    pairs.append((query_text(query), get_item_text(catalog_by_id[item_id])))
-                    owners.append((qid, item_id))
-        all_scores = []
-        for start in tqdm(range(0, len(pairs), batch_size),
-                          desc="Cross-Encoder reranking", unit="batch", leave=False):
-            batch = pairs[start:start + batch_size]
+        model_device = next(self.model.parameters()).device
+        item_text_cache = {}
+        grouped = {query["query_id"]: [] for query in queries}
+        pending_pairs, pending_owners = [], []
+
+        def flush_batch():
+            if not pending_pairs:
+                return
             encoded = self.tokenizer(
-                [x[0] for x in batch], [x[1] for x in batch],
+                [pair[0] for pair in pending_pairs],
+                [pair[1] for pair in pending_pairs],
                 padding=True, truncation=True, max_length=self.max_length,
                 return_tensors="pt",
             )
-            encoded = {k: v.to(DEVICE) for k, v in encoded.items()}
-            logits = self.model(**encoded).logits.reshape(-1)
-            all_scores.extend(logits.float().cpu().tolist())
+            encoded = {key: value.to(model_device) for key, value in encoded.items()}
+            logits = self.model(**encoded).logits.reshape(-1).float().cpu().tolist()
+            for (qid, item_id), score in zip(pending_owners, logits):
+                grouped[qid].append((item_id, float(score)))
+            pending_pairs.clear()
+            pending_owners.clear()
 
-        grouped = {}
-        for (qid, item_id), score in zip(owners, all_scores):
-            grouped.setdefault(qid, []).append((item_id, float(score)))
+        total_pairs = sum(len(candidate_map.get(q["query_id"], [])) for q in queries)
+        with tqdm(total=total_pairs, desc="Cross-Encoder reranking",
+                  unit="pair", leave=False) as progress:
+            for query in queries:
+                qid = query["query_id"]
+                qtext = query_text(query)
+                for item_id in candidate_map.get(qid, []):
+                    item = catalog_by_id.get(item_id)
+                    if item is None:
+                        continue
+                    if item_id not in item_text_cache:
+                        item_text_cache[item_id] = get_item_text(item)
+                    pending_pairs.append((qtext, item_text_cache[item_id]))
+                    pending_owners.append((qid, item_id))
+                    if len(pending_pairs) >= batch_size:
+                        flush_batch()
+                    progress.update(1)
+            flush_batch()
+
         predictions, score_map = {}, {}
         for query in queries:
             qid = query["query_id"]
-            ranked = sorted(grouped.get(qid, []), key=lambda x: (-x[1], str(x[0])))[:top_k]
+            ranked = sorted(
+                grouped[qid], key=lambda x: (-x[1], str(x[0]))
+            )[:top_k]
             predictions[qid] = [item for item, _ in ranked]
             score_map[qid] = [score for _, score in ranked]
         return predictions, score_map
@@ -349,7 +426,8 @@ def train_crossencoder_ltr(
     checkpoint_dir="outputs/models/crossencoder", max_length=256,
     epochs=2, batch_size=16, learning_rate=2e-5, warmup_ratio=0.06,
     negatives_per_query=16, weight_decay=0.01, use_amp=True, seed=42,
-    inference_batch_size=64, final_k=10,
+    inference_batch_size=64, final_k=10, hard_negative_fraction=0.5,
+    pipeline_metadata=None,
 ):
     """Fine-tune a pretrained Cross-Encoder on candidate-derived positive/negative pairs.
 
@@ -364,7 +442,8 @@ def train_crossencoder_ltr(
         raise ValueError("warmup_ratio must be in [0, 1).")
     catalog_by_id = {item["item_id"]: item for item in catalog}
     examples, skipped = _training_examples(
-        train_queries, train_candidates, catalog_by_id, negatives_per_query, seed
+        train_queries, train_candidates, catalog_by_id, negatives_per_query,
+        seed, hard_negative_fraction=hard_negative_fraction,
     )
     model = CrossEncoderLTR(base_model_name, max_length)
     optimizer = torch.optim.AdamW(
@@ -386,6 +465,11 @@ def train_crossencoder_ltr(
     best_predictions = None
     best_state = None
     epoch_losses = []
+    positive_count = sum(1 for example in examples if example[2] > 0.5)
+    negative_count = len(examples) - positive_count
+    if negative_count == 0:
+        raise ValueError("Cross-Encoder training requires at least one negative example.")
+    positive_weight_value = negative_count / max(positive_count, 1)
     started = time.perf_counter()
 
     for epoch in range(epochs):
@@ -408,7 +492,7 @@ def train_crossencoder_ltr(
             with torch.autocast(device_type=DEVICE.type, dtype=amp_dtype, enabled=amp_enabled):
                 logits = model.model(**encoded).logits.reshape(-1).float()
                 positive_weight = torch.tensor(
-                    [max(1, negatives_per_query)], dtype=torch.float32, device=DEVICE
+                    [positive_weight_value], dtype=torch.float32, device=DEVICE
                 )
                 loss = F.binary_cross_entropy_with_logits(
                     logits, labels, pos_weight=positive_weight
@@ -446,8 +530,12 @@ def train_crossencoder_ltr(
                 "best_validation_recall": best_recall,
                 "learning_rate": learning_rate, "warmup_ratio": warmup_ratio,
                 "batch_size": batch_size, "negatives_per_query": negatives_per_query,
+                "hard_negative_fraction": hard_negative_fraction,
+                "positive_count": positive_count, "negative_count": negative_count,
+                "positive_weight": positive_weight_value,
                 "weight_decay": weight_decay, "use_amp": amp_enabled,
                 "num_training_pairs": len(examples), "skipped_training_queries": skipped,
+                "pipeline_metadata": pipeline_metadata or {},
                 "epoch_losses": epoch_losses,
             }
         print(f"Cross-Encoder epoch {epoch + 1}: loss={epoch_loss:.4f}, Recall@{final_k}={recall:.4f}")
@@ -480,7 +568,7 @@ def run_multistage_experiment(
     cross_encoder_batch_size=16, cross_encoder_learning_rate=2e-5,
     cross_encoder_warmup_ratio=0.06, cross_encoder_negatives_per_query=16,
     cross_encoder_use_amp=True, inference_batch_size=64, final_k=10,
-    cache_dir="cache/multistage_dense",
+    cache_dir="cache/multistage_dense", hard_negative_fraction=0.5,
 ):
     """Generate train/validation candidates, train CE, and evaluate its best checkpoint."""
     all_queries = list(train_queries) + list(validation_queries)
@@ -512,9 +600,29 @@ def run_multistage_experiment(
         warmup_ratio=cross_encoder_warmup_ratio,
         negatives_per_query=cross_encoder_negatives_per_query,
         use_amp=cross_encoder_use_amp, inference_batch_size=inference_batch_size,
-        final_k=final_k,
+        final_k=final_k, hard_negative_fraction=hard_negative_fraction,
+        pipeline_metadata={
+            "dense_source": dense_source, "dense_model_key": dense_model_key,
+            "dense_checkpoint_path": str(dense_checkpoint_path) if dense_checkpoint_path else None,
+            "bm25_k": bm25_k, "dense_k": dense_k, "fusion_k": fusion_k,
+            "rrf_alpha": rrf_alpha, "dense_max_length": dense_max_length,
+            "dense_aggregation_top_n": dense_aggregation_top_n,
+        },
     )
+    alpha_values = [0.0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0]
+    alpha_sweep = {}
+    for alpha_value in alpha_values:
+        fused_at_alpha, _ = weighted_rrf(
+            candidate_result["bm25"], candidate_result["dense"],
+            alpha=alpha_value, top_k=fusion_k,
+        )
+        alpha_sweep[str(alpha_value)] = evaluate_recall(
+            {q["query_id"]: fused_at_alpha[q["query_id"]] for q in validation_queries},
+            qrels_validation, k=fusion_k, show_progress=False,
+        )
+
     metrics = {
+        "RRF_alpha_sweep": alpha_sweep,
         "BM25": evaluate_recall(
             {q["query_id"]: candidate_result["bm25"][q["query_id"]] for q in validation_queries},
             qrels_validation, k=fusion_k, show_progress=False,
@@ -544,6 +652,7 @@ def run_multistage_experiment(
             "cross_encoder_learning_rate": cross_encoder_learning_rate,
             "cross_encoder_warmup_ratio": cross_encoder_warmup_ratio,
             "cross_encoder_negatives_per_query": cross_encoder_negatives_per_query,
+            "cross_encoder_hard_negative_fraction": hard_negative_fraction,
             "final_k": final_k,
         },
     }
