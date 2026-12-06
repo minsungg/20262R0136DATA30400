@@ -103,6 +103,7 @@ class LateInteractionEmbeddingCache:
             range(0, len(missing), batch_size),
             desc=desc or "Late Interaction item cache",
             unit="batch",
+            leave=False,
             disable=(desc is None or not missing),
         ):
             chunk = missing[start:start + batch_size]
