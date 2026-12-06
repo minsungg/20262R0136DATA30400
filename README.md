@@ -36,13 +36,18 @@
 - BM25-hard-negative 전략을 선택하면 training split의 BM25 candidate pool을 별도로 생성합니다. Validation candidate pool은 학습 전략과 무관하게 동일하게 유지하여 공정하게 비교합니다.
 - 학습 중에는 encoder가 매 optimizer step 업데이트되므로 stale embedding cache를 사용하지 않습니다. Transformer forward는 `ENCODE_BATCH_SIZE` 단위로 나눠 activation peak를 제한합니다. 학습 완료 후 encoder/tokenizer checkpoint는 `experiments/runs/<run_id>/checkpoint/`에 저장됩니다. Inference에서는 후보 Item embedding을 FP16 디스크 캐시(`cache/biencoder_ltr/`)에 저장하고 동일 checkpoint 및 텍스트에 대해 Validation/Submission에서 재사용합니다.
 
-## 추가 예정
+## Hybrid retrieval + Cross-Encoder
 
-- Late Interaction fine-tuning
-- Fine-tuned multi-stage retrieval/reranking pipeline
+- Sparse branch: reuse the existing `BM25Retriever` and its index/settings unchanged.
+- Dense branch: full-catalog `facebook/contriever-msmarco` retrieval. The five reviews are encoded independently with attention-mask mean pooling, L2 normalization, and exact inner-product scoring.
+- Candidate generation: BM25 Top-500 + Dense Top-500 → weighted RRF Top-50, using `alpha/rank_bm25 + (1-alpha)/rank_dense`. The notebook sweeps alpha 0.2 / 0.5 / 0.8.
+- Reranking: pretrained `cross-encoder/ms-marco-MiniLM-L6-v2`, original ranking head, no fine-tuning. Five reviews are joined into one query; product title appears first in the product text; max sequence length is 256. CE score alone determines final Top-10.
+- Validation compares BM25 Top-50 → CE and Hybrid Top-50 → the same CE model. Retrieval, cache preparation, model loading, and reranking times are reported separately.
+- Dense item embeddings are persisted as FP16 under `cache/hybrid_dense/`; metadata records the ordered `catalog_ids` and model/preprocessing fingerprint. Cache files are git-ignored.
+- Ranked candidates, alpha-sweep results, CE outputs, metrics, and timings are stored under `experiments/runs/<run_id>/`.
 
-해당 두 섹션은 현재 빈 코드 셀과 구현 예정 안내만 포함합니다.
-
+This is a zero-shot first implementation. Dense fine-tuning is intentionally kept separate until the hybrid candidate-generation and reranking baseline has been evaluated.
+ 
 ## Experiment tracking
 
 각 fine-tuning 실행은 `experiments/runs/<run_id>/`에 다음 정보를 기록합니다.
