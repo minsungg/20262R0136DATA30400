@@ -376,6 +376,7 @@ def train_crossencoder_ltr(
     best_recall = -1.0
     best_epoch = 0
     best_predictions = None
+    best_state = None
     epoch_losses = []
     started = time.perf_counter()
 
@@ -421,6 +422,11 @@ def train_crossencoder_ltr(
             best_recall = recall
             best_epoch = epoch + 1
             best_predictions = val_predictions
+            # Keep the best weights on CPU; reloading a second model on GPU can OOM.
+            best_state = {
+                key: value.detach().cpu().clone()
+                for key, value in model.model.state_dict().items()
+            }
             model.training_stats = {
                 "base_model_name": base_model_name, "max_length": max_length,
                 "epochs_requested": epochs, "best_epoch": best_epoch,
@@ -431,19 +437,19 @@ def train_crossencoder_ltr(
                 "num_training_pairs": len(examples), "skipped_training_queries": skipped,
                 "epoch_losses": epoch_losses,
             }
-            model.save_checkpoint(checkpoint_dir)
         print(f"Cross-Encoder epoch {epoch + 1}: loss={epoch_loss:.4f}, Recall@{final_k}={recall:.4f}")
 
     training_time = round(time.perf_counter() - started, 3)
-    # Reload the best checkpoint so returned predictions/model are aligned.
-    best_model = CrossEncoderLTR.from_checkpoint(checkpoint_dir)
-    best_model.training_stats.update({
+    if best_state is None:
+        raise RuntimeError("Cross-Encoder training did not produce a valid checkpoint.")
+    model.model.load_state_dict(best_state)
+    model.training_stats.update({
         "training_time_sec": training_time,
         "best_epoch": best_epoch,
     })
-    best_model.save_checkpoint(checkpoint_dir)
-    return best_model, best_predictions, {
-        **best_model.training_stats,
+    model.save_checkpoint(checkpoint_dir)
+    return model, best_predictions, {
+        **model.training_stats,
         "training_time_sec": training_time,
         "best_epoch": best_epoch,
         "best_validation_recall": best_recall,
