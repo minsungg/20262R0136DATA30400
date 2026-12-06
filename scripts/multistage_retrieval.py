@@ -356,6 +356,12 @@ def train_crossencoder_ltr(
     The validation set is used only for model selection. Training candidates always
     receive the gold item as a positive, even if BM25+Bi-Encoder retrieval missed it.
     """
+    if epochs < 1 or batch_size < 1 or negatives_per_query < 1:
+        raise ValueError("epochs, batch_size, and negatives_per_query must be positive.")
+    if max_length < 8 or learning_rate <= 0 or inference_batch_size < 1:
+        raise ValueError("max_length, learning_rate, and inference_batch_size must be positive.")
+    if not 0.0 <= warmup_ratio < 1.0:
+        raise ValueError("warmup_ratio must be in [0, 1).")
     catalog_by_id = {item["item_id"]: item for item in catalog}
     examples, skipped = _training_examples(
         train_queries, train_candidates, catalog_by_id, negatives_per_query, seed
@@ -371,7 +377,10 @@ def train_crossencoder_ltr(
     amp_enabled = bool(use_amp and DEVICE.type == "cuda")
     amp_dtype = torch.bfloat16 if amp_enabled and torch.cuda.is_bf16_supported() else torch.float16
     scaler_enabled = amp_enabled and amp_dtype == torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=scaler_enabled)
+    try:
+        scaler = torch.amp.GradScaler("cuda", enabled=scaler_enabled)
+    except (AttributeError, TypeError):
+        scaler = torch.cuda.amp.GradScaler(enabled=scaler_enabled)
     best_recall = -1.0
     best_epoch = 0
     best_predictions = None
