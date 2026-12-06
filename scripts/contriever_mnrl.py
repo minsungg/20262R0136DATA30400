@@ -125,7 +125,7 @@ class ContrieverLTR:
     def _encode_inference(self, texts, batch_size, label):
         vectors = []
         self.encoder.eval()
-        for start in tqdm(range(0, len(texts), batch_size), desc=label, unit="batch"):
+        for start in tqdm(range(0, len(texts), batch_size), desc=label, unit="batch", leave=False):
             with torch.autocast(
                 device_type=DEVICE.type,
                 dtype=torch.bfloat16 if DEVICE.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float16,
