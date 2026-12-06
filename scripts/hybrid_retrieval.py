@@ -1,7 +1,7 @@
-"""Independent BM25 + dense hybrid retrieval followed by a pretrained Cross-Encoder.
+"""Full-catalog BM25 + Contriever retrieval, weighted RRF, and pretrained CE reranking.
 
-This module is deliberately separate from the existing zero-shot/LTR Bi-Encoder paths.
-Dense item vectors are cached locally; no fine-tuning or ANN index is used.
+The BM25 path is injected from the existing BM25Retriever and remains unchanged.
+The dense branch mirrors the zero-shot BiEncoderRetriever representation.
 """
 import hashlib
 import json
@@ -15,304 +15,355 @@ from tqdm.auto import tqdm
 
 from .config import DEVICE
 from .evaluation import evaluate_recall
+from .experiment.runner import ExperimentRun
 from .text_utils import get_item_text, get_query_reviews
 
-
-DENSE_MODELS = {
-    "contriever_msmarco": {
-        "name": "facebook/contriever-msmarco",
-        "pooling": "mean",
-        "normalize": False,
-    },
-    "msmarco_minilm_l12_cos_v5": {
-        "name": "sentence-transformers/msmarco-MiniLM-L12-cos-v5",
-        "pooling": "mean",
-        "normalize": True,
-    },
-}
+DEFAULT_DENSE_MODEL = "facebook/contriever-msmarco"
 DEFAULT_CROSS_ENCODER = "cross-encoder/ms-marco-MiniLM-L6-v2"
 
 
-def _query_text(query):
-    # Keep all five reviews, with explicit boundaries, as one CE query.
+def _ce_query(query):
     return " [SEP] ".join(get_query_reviews(query))
 
 
-class DenseCatalogRetriever:
-    """Full-catalog dense retrieval with persistent FP16 catalog embeddings."""
+class ContrieverCatalogRetriever:
+    """Exact full-catalog search; five reviews are encoded independently."""
 
-    def __init__(self, catalog, catalog_ids, model_key, max_length=256,
-                 batch_size=64, cache_dir="cache/hybrid_dense"):
-        if model_key not in DENSE_MODELS:
-            raise ValueError(f"Unknown dense model key: {model_key}")
-        cfg = DENSE_MODELS[model_key]
-        self.model_key = model_key
-        self.model_name = cfg["name"]
-        self.pooling = cfg["pooling"]
-        self.normalize = cfg["normalize"]
+    def __init__(self, catalog, catalog_ids, model_name=DEFAULT_DENSE_MODEL,
+                 max_length=256, batch_size=64, aggregation_top_n=1,
+                 cache_dir="cache/hybrid_dense"):
+        if len(catalog) != len(catalog_ids) or len(set(catalog_ids)) != len(catalog_ids):
+            raise ValueError("catalog and unique catalog_ids must have matching lengths")
+        if not 1 <= aggregation_top_n <= 5:
+            raise ValueError("aggregation_top_n must be between 1 and 5")
         self.ids = list(catalog_ids)
-        if len(catalog) != len(self.ids) or len(set(self.ids)) != len(self.ids):
-            raise ValueError("catalog/catalog_ids must have matching lengths and unique IDs")
+        self.model_name, self.max_length = model_name, int(max_length)
+        self.batch_size, self.aggregation_top_n = int(batch_size), int(aggregation_top_n)
         self.device = DEVICE
-        self.max_length = int(max_length)
-        self.batch_size = int(batch_size)
-        self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-        self.encoder = AutoModel.from_pretrained(self.model_name).to(self.device).eval()
-        self.item_texts = [get_item_text(item) for item in catalog]
-        digest = hashlib.sha256()
-        digest.update(json.dumps({
-            "model": self.model_name, "pooling": self.pooling,
-            "normalize": self.normalize, "max_length": self.max_length,
-            "ids": [str(x) for x in self.ids],
-        }, sort_keys=True).encode())
-        for value in self.item_texts:
-            digest.update(value.encode("utf-8")); digest.update(b"\0")
+        self.item_texts = [get_item_text(x) for x in catalog]
+        started = time.perf_counter()
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+        self.encoder = AutoModel.from_pretrained(model_name).to(DEVICE).eval()
+        self.model_load_time_sec = time.perf_counter() - started
+
+        settings = {
+            "model": model_name, "max_length": self.max_length,
+            "pooling": "attention_mask_mean", "normalization": "l2",
+            "aggregation_top_n": self.aggregation_top_n,
+            "catalog_ids": [str(x) for x in self.ids],
+            "text_builder": "get_item_text_v1",
+            "embedding_version": "contriever_mean_l2_independent_reviews_v1",
+        }
+        digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode())
+        for text in self.item_texts:
+            digest.update(text.encode("utf-8")); digest.update(b"\\0")
         self.fingerprint = digest.hexdigest()
         self.cache_dir = Path(cache_dir)
-        self.cache_path = self.cache_dir / f"{model_key}_{self.fingerprint[:20]}.npy"
-        self.metadata_path = self.cache_path.with_suffix(".json")
-        self.cache_info = {"cache_hit": False, "cache_load_time_sec": 0.0,
-                           "encoding_time_sec": 0.0}
+        safe_name = model_name.replace("/", "__")
+        self.cache_path = self.cache_dir / f"{safe_name}_{self.fingerprint[:20]}.npy"
+        self.meta_path = self.cache_path.with_suffix(".json")
+        self.cache_info = {"cache_hit": False, "cache_path": str(self.cache_path),
+                           "cache_load_time_sec": 0.0, "catalog_encoding_time_sec": 0.0}
         self.item_embeddings = self._load_or_build()
 
     @torch.no_grad()
-    def _encode(self, texts, desc=None):
+    def _encode(self, texts, desc):
         chunks = []
         for start in tqdm(range(0, len(texts), self.batch_size), desc=desc,
                           unit="batch", leave=False):
-            batch = self.tokenizer(
-                texts[start:start+self.batch_size], padding=True, truncation=True,
-                max_length=self.max_length, return_tensors="pt"
-            )
-            batch = {k: v.to(self.device) for k, v in batch.items()}
-            hidden = self.encoder(**batch).last_hidden_state
-            mask = batch["attention_mask"].unsqueeze(-1).to(hidden.dtype)
+            tokens = self.tokenizer(texts[start:start+self.batch_size],
+                                    padding=True, truncation=True,
+                                    max_length=self.max_length, return_tensors="pt")
+            tokens = {k: v.to(DEVICE) for k, v in tokens.items()}
+            hidden = self.encoder(**tokens).last_hidden_state
+            mask = tokens["attention_mask"].unsqueeze(-1).to(hidden.dtype)
             vectors = (hidden * mask).sum(1) / mask.sum(1).clamp_min(1.0)
-            if self.normalize:
-                vectors = torch.nn.functional.normalize(vectors, p=2, dim=-1)
-            chunks.append(vectors)
+            chunks.append(torch.nn.functional.normalize(vectors, p=2, dim=-1))
         if not chunks:
-            return torch.empty((0, self.encoder.config.hidden_size), device=self.device)
-        return torch.cat(chunks, dim=0)
+            return torch.empty((0, self.encoder.config.hidden_size), device=DEVICE)
+        return torch.cat(chunks)
 
     def _load_or_build(self):
-        if self.cache_path.exists() and self.metadata_path.exists():
+        expected_ids = [str(x) for x in self.ids]
+        if self.cache_path.is_file() and self.meta_path.is_file():
             start = time.perf_counter()
             try:
-                meta = json.loads(self.metadata_path.read_text(encoding="utf-8"))
-                arr = np.load(self.cache_path, mmap_mode="r")
-                if (meta.get("fingerprint") == self.fingerprint
-                    and arr.ndim == 2 and arr.shape[0] == len(self.ids)):
+                meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+                array = np.load(self.cache_path, mmap_mode="r")
+                valid = (meta.get("fingerprint") == self.fingerprint
+                         and meta.get("catalog_ids") == expected_ids
+                         and meta.get("model_name") == self.model_name
+                         and meta.get("max_length") == self.max_length
+                         and meta.get("pooling") == "attention_mask_mean"
+                         and meta.get("normalization") == "l2"
+                         and array.ndim == 2 and array.shape[0] == len(self.ids))
+                if valid:
                     self.cache_info["cache_hit"] = True
                     self.cache_info["cache_load_time_sec"] = time.perf_counter()-start
-                    print(f"Loaded dense item cache: {self.cache_path}")
-                    return torch.from_numpy(np.array(arr, dtype=np.float32, copy=True)).to(self.device)
-            except (OSError, ValueError, json.JSONDecodeError):
-                pass
-        print(f"Encoding {len(self.item_texts):,} catalog items with {self.model_name}")
-        start = time.perf_counter()
-        vectors = self._encode(self.item_texts, desc=f"{self.model_key} catalog")
-        self.cache_info["encoding_time_sec"] = time.perf_counter()-start
+                    print("Loaded dense catalog cache:", self.cache_path)
+                    return torch.from_numpy(np.array(array, dtype=np.float32, copy=True)).to(DEVICE)
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                print("Dense cache is invalid; rebuilding.")
+        started = time.perf_counter()
+        vectors = self._encode(self.item_texts, "Contriever catalog encoding")
+        self.cache_info["catalog_encoding_time_sec"] = time.perf_counter()-started
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        temp = self.cache_path.with_name(self.cache_path.stem+".tmp.npy")
-        np.save(temp, vectors.detach().cpu().numpy().astype(np.float16))
+        temp = self.cache_path.with_name(self.cache_path.stem + ".tmp.npy")
+        np.save(temp, vectors.cpu().numpy().astype(np.float16))
         temp.replace(self.cache_path)
-        self.metadata_path.write_text(json.dumps({
+        meta = {
             "fingerprint": self.fingerprint, "model_name": self.model_name,
-            "pooling": self.pooling, "normalize": self.normalize,
-            "max_length": self.max_length, "num_items": len(self.ids),
-            "dtype": "float16",
-        }, indent=2), encoding="utf-8")
-        print(f"Saved dense item cache: {self.cache_path}")
+            "max_length": self.max_length, "pooling": "attention_mask_mean",
+            "normalization": "l2", "similarity": "inner_product",
+            "aggregation_top_n": self.aggregation_top_n,
+            "catalog_ids": expected_ids, "num_items": len(self.ids),
+            "embedding_dim": int(vectors.shape[1]), "dtype": "float16",
+        }
+        self.meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        print("Saved dense catalog cache:", self.cache_path)
         return vectors
 
     @torch.no_grad()
-    def retrieve(self, queries, top_k=500, chunk_size=32):
-        predictions, scores_out = {}, {}
-        for start in tqdm(range(0, len(queries), chunk_size),
-                          desc=f"Full-catalog dense retrieval ({self.model_key})"):
-            batch_queries = queries[start:start+chunk_size]
-            texts = [_query_text(q) for q in batch_queries]
-            query_vecs = self._encode(texts, desc="Query encoding")
-            scores = query_vecs @ self.item_embeddings.T
-            values, indices = torch.topk(scores, k=min(top_k, len(self.ids)), dim=1)
-            for offset, (idx, val) in enumerate(zip(indices.cpu().tolist(), values.cpu().tolist())):
-                qid = batch_queries[offset]["query_id"]
+    def retrieve(self, queries, top_k=500, query_chunk_size=32):
+        if not 1 <= top_k <= len(self.ids):
+            raise ValueError("top_k must be between 1 and catalog size")
+        predictions, score_maps = {}, {}
+        for start in tqdm(range(0, len(queries), query_chunk_size),
+                          desc="Full-catalog Contriever retrieval", unit="query batch"):
+            batch = queries[start:start+query_chunk_size]
+            reviews = [r for q in batch for r in get_query_reviews(q)]
+            qvec = self._encode(reviews, "Independent review encoding")
+            qvec = qvec.view(len(batch), 5, -1)
+            # [batch, 5, catalog_size] exact inner-product scores.
+            scores = torch.matmul(qvec, self.item_embeddings.T)
+            scores = torch.topk(scores, self.aggregation_top_n, dim=1).values.mean(1)
+            values, indices = torch.topk(scores, min(top_k, len(self.ids)), dim=1)
+            for query, idx, val in zip(batch, indices.cpu().tolist(), values.float().cpu().tolist()):
+                qid = query["query_id"]
                 predictions[qid] = [self.ids[i] for i in idx]
-                scores_out[qid] = [float(x) for x in val]
-        return predictions, scores_out
+                score_maps[qid] = [float(x) for x in val]
+        return predictions, score_maps
 
 
 def weighted_reciprocal_rank_fusion(bm25_ranked, dense_ranked, alpha=0.2, top_k=50):
-    """Weighted reciprocal-rank fusion; absent rank contributes zero."""
-    if not 0.0 <= alpha <= 1.0:
-        raise ValueError("alpha must be in [0, 1]")
-    output, score_output = {}, {}
-    query_ids = set(bm25_ranked) | set(dense_ranked)
-    for qid in query_ids:
+    """Weighted RRF: alpha/rank_BM25 + (1-alpha)/rank_dense; ranks start at 1."""
+    if not 0 <= alpha <= 1 or top_k < 1:
+        raise ValueError("alpha must be in [0,1] and top_k must be positive")
+    fused, score_maps = {}, {}
+    qids = list(dict.fromkeys([*bm25_ranked, *dense_ranked]))
+    for qid in qids:
         scores = {}
-        for rank, item_id in enumerate(bm25_ranked.get(qid, []), start=1):
+        for rank, item_id in enumerate(bm25_ranked.get(qid, []), 1):
             scores[item_id] = scores.get(item_id, 0.0) + alpha / rank
-        for rank, item_id in enumerate(dense_ranked.get(qid, []), start=1):
-            scores[item_id] = scores.get(item_id, 0.0) + (1.0-alpha) / rank
+        for rank, item_id in enumerate(dense_ranked.get(qid, []), 1):
+            scores[item_id] = scores.get(item_id, 0.0) + (1-alpha) / rank
         ranked = sorted(scores.items(), key=lambda x: (-x[1], str(x[0])))[:top_k]
-        output[qid] = [item for item, _ in ranked]
-        score_output[qid] = [float(score) for _, score in ranked]
-    return output, score_output
+        fused[qid] = [item for item, _ in ranked]
+        score_maps[qid] = [float(score) for _, score in ranked]
+    return fused, score_maps
 
 
 class PretrainedCrossEncoder:
-    """Use the checkpoint's original sequence-classification/ranking head."""
+    """Original pretrained MS MARCO sequence-classification head; no fine-tuning."""
 
-    def __init__(self, model_name=DEFAULT_CROSS_ENCODER, max_length=512,
-                 batch_size=32):
-        self.model_name = model_name
-        self.max_length = int(max_length)
+    def __init__(self, model_name=DEFAULT_CROSS_ENCODER, max_length=256, batch_size=32):
+        self.model_name, self.max_length = model_name, int(max_length)
         self.batch_size = int(batch_size)
+        start = time.perf_counter()
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.model = AutoModelForSequenceClassification.from_pretrained(model_name).to(DEVICE).eval()
+        self.load_time_sec = time.perf_counter() - start
         self.length_diagnostics = None
 
     @torch.no_grad()
-    def rerank(self, queries, candidate_map, catalog_by_id, top_k=10):
-        predictions, score_map = {}, {}
+    def rerank(self, queries, candidates, catalog_by_id, top_k=10):
+        predictions, score_maps = {}, {}
         for query in tqdm(queries, desc="Cross-Encoder reranking"):
             qid = query["query_id"]
-            candidates = candidate_map.get(qid, [])
-            if not candidates:
-                predictions[qid], score_map[qid] = [], []
+            ids = candidates.get(qid, [])
+            unknown = [x for x in ids if x not in catalog_by_id]
+            if unknown:
+                raise KeyError(f"Unknown catalog item IDs for {qid}: {unknown[:5]}")
+            if not ids:
+                predictions[qid], score_maps[qid] = [], []
                 continue
-            qtext = _query_text(query)
-            pairs = [(qtext, get_item_text(catalog_by_id[item_id]))
-                     for item_id in candidates if item_id in catalog_by_id]
-            valid_ids = [item_id for item_id in candidates if item_id in catalog_by_id]
-            if self.length_diagnostics is None and pairs:
-                sample_pairs = pairs[:min(100, len(pairs))]
-                raw = self.tokenizer(
-                    [x[0] for x in sample_pairs], [x[1] for x in sample_pairs],
-                    truncation=False, padding=False,
-                )
-                lengths = [len(ids) for ids in raw["input_ids"]]
+            qtext = _ce_query(query)
+            product_texts = [get_item_text(catalog_by_id[x]) for x in ids]
+            if self.length_diagnostics is None:
+                raw = self.tokenizer([qtext]*min(100, len(ids)),
+                                     product_texts[:100], truncation=False, padding=False)
+                lengths = [len(x) for x in raw["input_ids"]]
                 self.length_diagnostics = {
                     "sampled_pairs": len(lengths),
                     "max_untruncated_tokens": max(lengths),
                     "mean_untruncated_tokens": round(float(np.mean(lengths)), 1),
-                    "pairs_over_max_length": sum(n > self.max_length for n in lengths),
+                    "pairs_over_max_length": sum(x > self.max_length for x in lengths),
                     "max_length": self.max_length,
                     "truncation_side": self.tokenizer.truncation_side,
                 }
-                print("Cross-Encoder input-length check:", self.length_diagnostics)
-            logits_all = []
-            for start in range(0, len(pairs), self.batch_size):
-                batch_pairs = pairs[start:start+self.batch_size]
-                encoded = self.tokenizer(
-                    [x[0] for x in batch_pairs], [x[1] for x in batch_pairs],
-                    padding=True, truncation=True, max_length=self.max_length,
-                    return_tensors="pt"
-                )
+                print("Cross-Encoder length diagnostics:", self.length_diagnostics)
+            scores = []
+            for start in range(0, len(ids), self.batch_size):
+                batch_products = product_texts[start:start+self.batch_size]
+                encoded = self.tokenizer([qtext]*len(batch_products), batch_products,
+                                         padding=True, truncation=True,
+                                         max_length=self.max_length, return_tensors="pt")
                 encoded = {k: v.to(DEVICE) for k, v in encoded.items()}
                 logits = self.model(**encoded).logits
                 if logits.ndim == 2 and logits.shape[-1] > 1:
                     logits = logits[:, -1]
-                logits_all.extend(logits.reshape(-1).float().cpu().tolist())
-            ranked = sorted(zip(valid_ids, logits_all),
-                            key=lambda x: x[1], reverse=True)[:top_k]
-            predictions[qid] = [item for item, _ in ranked]
-            score_map[qid] = [float(score) for _, score in ranked]
-        return predictions, score_map
+                scores.extend(logits.reshape(-1).float().cpu().tolist())
+            ranked = sorted(zip(ids, scores), key=lambda x: (-x[1], str(x[0])))[:top_k]
+            predictions[qid] = [x for x, _ in ranked]
+            score_maps[qid] = [float(s) for _, s in ranked]
+        return predictions, score_maps
+
+
+def _hit_queries(predictions, qrels, k):
+    return {qid for qid, items in predictions.items()
+            if set(items[:k]).intersection(qrels.get(qid, []))}
+
+
+def _save_rankings(path, predictions, scores=None):
+    data = {}
+    for qid, ids in predictions.items():
+        data[str(qid)] = ([{"item_id": item, "score": score}
+                           for item, score in zip(ids, scores.get(qid, []))]
+                          if scores is not None else ids)
+    Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str),
+                          encoding="utf-8")
 
 
 def run_hybrid_crossencoder_experiment(
-    catalog, catalog_ids, queries, qrels, bm25_retriever, dense_model_key,
-    bm25_k=500, dense_k=500, hybrid_k=50, alpha=0.2, final_k=10,
-    dense_max_length=256, dense_batch_size=64, dense_chunk_size=32,
-    cross_encoder_name=DEFAULT_CROSS_ENCODER, cross_encoder_max_length=512,
+    catalog, catalog_ids, queries, qrels, bm25_retriever,
+    bm25_k=500, dense_k=500, hybrid_k=50, alpha=0.2,
+    alpha_sweep=(0.2, 0.5, 0.8), final_k=10,
+    dense_model_name=DEFAULT_DENSE_MODEL, dense_max_length=256,
+    dense_batch_size=64, dense_aggregation_top_n=1, dense_query_chunk_size=32,
+    cross_encoder_name=DEFAULT_CROSS_ENCODER, cross_encoder_max_length=256,
     cross_encoder_batch_size=32, cache_dir="cache/hybrid_dense",
 ):
-    """Run and evaluate BM25, dense, hybrid candidates, and CE reranking."""
-    catalog_by_id = {item["item_id"]: item for item in catalog}
-    timings = {}
-    t0 = time.perf_counter()
+    """Validation: BM25/dense retrieval, alpha sweep, then identical CE comparisons."""
+    config = {
+        "experiment_id": "HYBRID_CE", "name": f"bm25_contriever_rrf_a{alpha:g}_ce",
+        "architecture": "bm25_dense_rrf_cross_encoder",
+        "training_method": "zero_shot_dense_pretrained_cross_encoder",
+        "bm25_retriever": "existing_BM25Retriever_unchanged", "bm25_k": bm25_k,
+        "dense_model": dense_model_name, "dense_k": dense_k,
+        "dense_max_length": dense_max_length, "dense_pooling": "attention_mask_mean",
+        "dense_normalization": "l2", "dense_similarity": "inner_product",
+        "dense_aggregation_top_n": dense_aggregation_top_n, "hybrid_k": hybrid_k,
+        "rrf_alpha_bm25": alpha, "rrf_formula": "alpha/rank_bm25+(1-alpha)/rank_dense",
+        "cross_encoder": cross_encoder_name, "cross_encoder_max_length": cross_encoder_max_length,
+        "cross_encoder_batch_size": cross_encoder_batch_size, "final_k": final_k,
+        "evaluation_split": "validation", "num_catalog_items": len(catalog),
+        "num_validation_queries": len(queries),
+    }
+    with ExperimentRun(config) as run:
+        started = time.perf_counter()
+        bm25_candidates, bm25_scores = bm25_retriever.retrieve_with_scores(queries, top_k=bm25_k)
+        bm25_time = time.perf_counter() - started
+
+        dense = ContrieverCatalogRetriever(
+            catalog, catalog_ids, dense_model_name, dense_max_length,
+            dense_batch_size, dense_aggregation_top_n, cache_dir)
+        dense_info = dict(dense.cache_info)
+        started = time.perf_counter()
+        dense_candidates, dense_scores = dense.retrieve(queries, dense_k, dense_query_chunk_size)
+        dense_search_time = time.perf_counter() - started
+
+        alpha_runs = {}
+        for weight in alpha_sweep:
+            ranked, _ = weighted_reciprocal_rank_fusion(
+                bm25_candidates, dense_candidates, float(weight), hybrid_k)
+            alpha_runs[str(weight)] = {
+                "predictions": ranked,
+                "metrics": evaluate_recall(ranked, qrels, k=hybrid_k, show_progress=False),
+            }
+        hybrid_candidates, hybrid_scores = weighted_reciprocal_rank_fusion(
+            bm25_candidates, dense_candidates, alpha, hybrid_k)
+
+        catalog_by_id = {x["item_id"]: x for x in catalog}
+        cross_encoder = PretrainedCrossEncoder(
+            cross_encoder_name, cross_encoder_max_length, cross_encoder_batch_size)
+        bm25_top50 = {qid: ids[:hybrid_k] for qid, ids in bm25_candidates.items()}
+        started = time.perf_counter()
+        bm25_ce, bm25_ce_scores = cross_encoder.rerank(
+            queries, bm25_top50, catalog_by_id, final_k)
+        bm25_ce_time = time.perf_counter() - started
+        started = time.perf_counter()
+        hybrid_ce, hybrid_ce_scores = cross_encoder.rerank(
+            queries, hybrid_candidates, catalog_by_id, final_k)
+        hybrid_ce_time = time.perf_counter() - started
+
+        metrics = {
+            "BM25": {**evaluate_recall(bm25_candidates, qrels, 10, False),
+                     **evaluate_recall(bm25_candidates, qrels, 50, False)},
+            "Dense": {**evaluate_recall(dense_candidates, qrels, 10, False),
+                      **evaluate_recall(dense_candidates, qrels, 50, False)},
+            "Hybrid": {**evaluate_recall(hybrid_candidates, qrels, 10, False),
+                       **evaluate_recall(hybrid_candidates, qrels, hybrid_k, False)},
+            "BM25_CrossEncoder": evaluate_recall(bm25_ce, qrels, final_k, False),
+            "Hybrid_CrossEncoder": evaluate_recall(hybrid_ce, qrels, final_k, False),
+            "alpha_sweep": {key: value["metrics"] for key, value in alpha_runs.items()},
+        }
+        b_hit, h_hit = _hit_queries(bm25_top50, qrels, hybrid_k), _hit_queries(hybrid_candidates, qrels, hybrid_k)
+        b_pre, h_pre = _hit_queries(bm25_top50, qrels, final_k), _hit_queries(hybrid_candidates, qrels, final_k)
+        b_post, h_post = _hit_queries(bm25_ce, qrels, final_k), _hit_queries(hybrid_ce, qrels, final_k)
+        metrics["candidate_changes"] = {
+            "hybrid_top50_new_gold_queries_vs_bm25": len(h_hit-b_hit),
+            "hybrid_top50_lost_gold_queries_vs_bm25": len(b_hit-h_hit),
+            "bm25_ce_top10_new_gold_queries": len(b_post-b_pre),
+            "bm25_ce_top10_lost_gold_queries": len(b_pre-b_post),
+            "hybrid_ce_top10_new_gold_queries": len(h_post-h_pre),
+            "hybrid_ce_top10_lost_gold_queries": len(h_pre-h_post),
+        }
+        metrics["timings_sec"] = {
+            "bm25_retrieval": round(bm25_time, 3),
+            "dense_model_load": round(dense.model_load_time_sec, 3),
+            "dense_catalog_encoding": round(dense_info["catalog_encoding_time_sec"], 3),
+            "dense_cache_load": round(dense_info["cache_load_time_sec"], 3),
+            "dense_query_retrieval_cache_ready": round(dense_search_time, 3),
+            "cross_encoder_model_load": round(cross_encoder.load_time_sec, 3),
+            "cross_encoder_bm25_top50": round(bm25_ce_time, 3),
+            "cross_encoder_hybrid_top50": round(hybrid_ce_time, 3),
+        }
+        metrics["dense_cache"] = dense_info
+        metrics["cross_encoder_input_length_diagnostics"] = cross_encoder.length_diagnostics
+
+        _save_rankings(run.run_dir/"bm25_top500.json", bm25_candidates, bm25_scores)
+        _save_rankings(run.run_dir/"dense_top500.json", dense_candidates, dense_scores)
+        _save_rankings(run.run_dir/"hybrid_top50.json", hybrid_candidates, hybrid_scores)
+        _save_rankings(run.run_dir/"bm25_crossencoder_top10.json", bm25_ce, bm25_ce_scores)
+        _save_rankings(run.run_dir/"hybrid_crossencoder_top10.json", hybrid_ce, hybrid_ce_scores)
+        for key, value in alpha_runs.items():
+            _save_rankings(run.run_dir/f"hybrid_alpha_{key}_top{hybrid_k}.json", value["predictions"])
+        run.log_metrics(metrics)
+        run.save_predictions(hybrid_ce, hybrid_ce_scores)
+        return {"metrics": metrics, "bm25_candidates": bm25_candidates,
+                "dense_candidates": dense_candidates, "hybrid_candidates": hybrid_candidates,
+                "bm25_crossencoder": bm25_ce, "hybrid_crossencoder": hybrid_ce,
+                "run_dir": str(run.run_dir)}
+
+
+def run_hybrid_submission(
+    catalog, catalog_ids, queries, bm25_retriever, bm25_k=500, dense_k=500,
+    hybrid_k=50, alpha=0.2, final_k=10, dense_model_name=DEFAULT_DENSE_MODEL,
+    dense_max_length=256, dense_batch_size=64, dense_aggregation_top_n=1,
+    dense_query_chunk_size=32, cross_encoder_name=DEFAULT_CROSS_ENCODER,
+    cross_encoder_max_length=256, cross_encoder_batch_size=32,
+    cache_dir="cache/hybrid_dense",
+):
+    """Test-time counterpart; item_id is used only for mapping and output."""
     bm25_candidates, _ = bm25_retriever.retrieve_with_scores(queries, top_k=bm25_k)
-    timings["bm25_retrieval_sec"] = time.perf_counter()-t0
-
-    t0 = time.perf_counter()
-    dense = DenseCatalogRetriever(
-        catalog, catalog_ids, dense_model_key, max_length=dense_max_length,
-        batch_size=dense_batch_size, cache_dir=cache_dir,
-    )
-    timings["dense_model_and_cache_prepare_sec"] = time.perf_counter()-t0
-    cache_info = dict(dense.cache_info)
-    t0 = time.perf_counter()
-    dense_candidates, _ = dense.retrieve(queries, top_k=dense_k, chunk_size=dense_chunk_size)
-    timings["dense_cached_query_search_sec"] = time.perf_counter()-t0
-    timings["dense_cache_encoding_sec"] = cache_info["encoding_time_sec"]
-    timings["dense_cache_load_sec"] = cache_info["cache_load_time_sec"]
-    t0 = time.perf_counter()
-    bm25_top_hybrid_budget = {qid: items[:hybrid_k] for qid, items in bm25_candidates.items()}
-    hybrid_candidates, hybrid_scores = weighted_reciprocal_rank_fusion(
-        bm25_candidates, dense_candidates, alpha=alpha, top_k=hybrid_k
-    )
-    timings["fusion_sec"] = time.perf_counter()-t0
-
-    t0 = time.perf_counter()
-    cross_encoder = PretrainedCrossEncoder(
-        cross_encoder_name, max_length=cross_encoder_max_length,
-        batch_size=cross_encoder_batch_size,
-    )
-    bm25_ce, _ = cross_encoder.rerank(queries, bm25_top_hybrid_budget, catalog_by_id, top_k=final_k)
-    timings["cross_encoder_bm25_sec"] = time.perf_counter()-t0
-    t0 = time.perf_counter()
-    hybrid_ce, _ = cross_encoder.rerank(queries, hybrid_candidates, catalog_by_id, top_k=final_k)
-    timings["cross_encoder_hybrid_sec"] = time.perf_counter()-t0
-
-    metrics = {
-        "BM25": {
-            **evaluate_recall(bm25_candidates, qrels, k=10, show_progress=False),
-            **{f"Recall@{hybrid_k}": evaluate_recall(bm25_candidates, qrels, k=hybrid_k, show_progress=False)[f"Recall@{hybrid_k}"]},
-        },
-        "Dense": {
-            **evaluate_recall(dense_candidates, qrels, k=10, show_progress=False),
-            **{f"Recall@{hybrid_k}": evaluate_recall(dense_candidates, qrels, k=hybrid_k, show_progress=False)[f"Recall@{hybrid_k}"]},
-        },
-        "Hybrid": {
-            **evaluate_recall(hybrid_candidates, qrels, k=10, show_progress=False),
-            **{f"Recall@{hybrid_k}": evaluate_recall(hybrid_candidates, qrels, k=hybrid_k, show_progress=False)[f"Recall@{hybrid_k}"]},
-        },
-        "BM25_CrossEncoder": evaluate_recall(bm25_ce, qrels, k=final_k, show_progress=False),
-        "Hybrid_CrossEncoder": evaluate_recall(hybrid_ce, qrels, k=final_k, show_progress=False),
-    }
-    gold = {qid: set(items) for qid, items in qrels.items()}
-    bm25_hit = {qid for qid, items in bm25_top_hybrid_budget.items() if gold.get(qid, set()) & set(items)}
-    hybrid_hit = {qid for qid, items in hybrid_candidates.items() if gold.get(qid, set()) & set(items)}
-    bm25_ce_hit = {qid for qid, items in bm25_ce.items() if gold.get(qid, set()) & set(items)}
-    hybrid_ce_hit = {qid for qid, items in hybrid_ce.items() if gold.get(qid, set()) & set(items)}
-    bm25_pre_top10_hit = {qid for qid, items in bm25_top_hybrid_budget.items() if gold.get(qid, set()) & set(items[:final_k])}
-    hybrid_pre_top10_hit = {qid for qid, items in hybrid_candidates.items() if gold.get(qid, set()) & set(items[:final_k])}
-    metrics["candidate_changes"] = {
-        "hybrid_new_gold_queries_vs_bm25": len(hybrid_hit-bm25_hit),
-        "hybrid_lost_gold_queries_vs_bm25": len(bm25_hit-hybrid_hit),
-        "bm25_ce_top10_gold_queries": len(bm25_ce_hit),
-        "hybrid_ce_top10_gold_queries": len(hybrid_ce_hit),
-        "bm25_ce_top10_new_gold_queries": len(bm25_ce_hit-bm25_pre_top10_hit),
-        "bm25_ce_top10_lost_gold_queries": len(bm25_pre_top10_hit-bm25_ce_hit),
-        "hybrid_ce_top10_new_gold_queries": len(hybrid_ce_hit-hybrid_pre_top10_hit),
-        "hybrid_ce_top10_lost_gold_queries": len(hybrid_pre_top10_hit-hybrid_ce_hit),
-        "bm25_top50_gold_queries": len(bm25_hit),
-        "hybrid_top50_gold_queries": len(hybrid_hit),
-    }
-    metrics["cross_encoder_input_length_diagnostics"] = cross_encoder.length_diagnostics
-    metrics["timings_sec"] = timings
-    metrics["settings"] = {
-        "dense_model_key": dense_model_key, "dense_model": DENSE_MODELS[dense_model_key]["name"],
-        "cross_encoder": cross_encoder_name, "bm25_k": bm25_k, "dense_k": dense_k,
-        "hybrid_k": hybrid_k, "alpha_bm25": alpha, "final_k": final_k,
-        "dense_pooling": DENSE_MODELS[dense_model_key]["pooling"],
-        "dense_normalize": DENSE_MODELS[dense_model_key]["normalize"],
-    }
-    return {
-        "metrics": metrics, "bm25_candidates": bm25_candidates,
-        "dense_candidates": dense_candidates, "hybrid_candidates": hybrid_candidates,
-        "bm25_crossencoder": bm25_ce, "hybrid_crossencoder": hybrid_ce,
-        "dense_retriever": dense,
-    }
+    dense = ContrieverCatalogRetriever(
+        catalog, catalog_ids, dense_model_name, dense_max_length,
+        dense_batch_size, dense_aggregation_top_n, cache_dir)
+    dense_candidates, _ = dense.retrieve(queries, dense_k, dense_query_chunk_size)
+    candidates, _ = weighted_reciprocal_rank_fusion(
+        bm25_candidates, dense_candidates, alpha, hybrid_k)
+    catalog_by_id = {x["item_id"]: x for x in catalog}
+    ce = PretrainedCrossEncoder(cross_encoder_name, cross_encoder_max_length,
+                                cross_encoder_batch_size)
+    predictions, _ = ce.rerank(queries, candidates, catalog_by_id, final_k)
+    return predictions
