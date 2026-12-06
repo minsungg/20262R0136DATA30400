@@ -291,6 +291,7 @@ def build_candidate_maps(
         queries, top_k=dense_k, chunk_size=dense_query_chunk_size
     )
     dense_cache_info = dict(dense.cache_info)
+    dense_checkpoint_fingerprint = dense.checkpoint_fingerprint
     del dense
     gc.collect()
     if torch.cuda.is_available():
@@ -301,10 +302,7 @@ def build_candidate_maps(
     return {
         "bm25": bm25_candidates, "dense": dense_candidates,
         "fused": fused, "dense_cache": dense_cache_info,
-        "dense_checkpoint_fingerprint": (
-            checkpoint_fingerprint(dense_checkpoint_path)
-            if dense_source == "fine_tuned" else None
-        ),
+        "dense_checkpoint_fingerprint": dense_checkpoint_fingerprint,
     }
 
 
