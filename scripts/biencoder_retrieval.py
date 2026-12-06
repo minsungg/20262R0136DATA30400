@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from transformers import AutoTokenizer, AutoModel
-from tqdm.auto import tqdm
+from tqdm import tqdm
 
 from .config import DEVICE, EMBEDDING_BATCH_SIZE, RETRIEVAL_CHUNK_SIZE, TOP_K
 from .evaluation import evaluate_recall
@@ -112,7 +112,7 @@ class BiEncoderRetriever:
         chunks = []
         iterator = range(0, len(texts), self.batch_size)
         if show_progress:
-            iterator = tqdm(iterator, desc=desc, unit="batch")
+            iterator = tqdm(iterator, desc=desc, unit="batch", leave=False)
         for start in iterator:
             batch = texts[start:start + self.batch_size]
             tokens = self.tokenizer(
@@ -266,6 +266,7 @@ class BiEncoderRetriever:
             range(0, len(queries), self.chunk_size),
             desc="Full-catalog Bi-Encoder retrieval",
             unit="query batch",
+            leave=False,
         ):
             batch = queries[start:start + self.chunk_size]
             review_texts = [
