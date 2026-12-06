@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from torch import nn
 from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
-from tqdm.auto import tqdm
+from tqdm import tqdm
 
 from .config import DEVICE
 from .text_utils import get_item_text, get_query_reviews
@@ -356,7 +356,7 @@ def train_contriever_ltr(
         random.Random(seed + epoch).shuffle(epoch_examples)
         rng = random.Random(seed + 10_000 + epoch)
         model.encoder.train()
-        progress = tqdm(range(steps_per_epoch), desc=f"{objective}/{negative_strategy} epoch {epoch + 1}/{epochs}", unit="step")
+        progress = tqdm(range(steps_per_epoch), desc=f"{objective}/{negative_strategy} epoch {epoch + 1}/{epochs}", unit="step", leave=False)
         for step in progress:
             batch = epoch_examples[step * batch_size:(step + 1) * batch_size]
             if drop_last and len(batch) < batch_size:
