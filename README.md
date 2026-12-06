@@ -19,8 +19,7 @@
 | Zero-shot Bi-Encoder | pretrained embedding 기반 전체 catalog retrieval | 없음 |
 | Fine-tuned Bi-Encoder | BM25 Top-K 후보를 fine-tuned Contriever로 재정렬 | Full Transformer fine-tuning |
 | Fine-tuned Late Interaction | BM25 Top-K 후보를 token-level MaxSim으로 재정렬 | Full Transformer fine-tuning |
-| Multi-stage BM25 → Cross-Encoder | BM25 Top-500 → Cross-Encoder Top-50 → Top-10 | pretrained Cross-Encoder, no fine-tuning |
-| Multi-stage Hybrid → Cross-Encoder | BM25 Top-500 + full-catalog Dense Top-500 → weighted RRF Top-50 → Cross-Encoder Top-10 | pretrained Dense encoder and Cross-Encoder, no fine-tuning |
+| Multi-stage Hybrid → Trained Cross-Encoder | BM25 Top-500 + full-catalog Bi-Encoder Top-500 → weighted RRF Top-50 → fine-tuned Cross-Encoder Top-10 | selectable pretrained/fine-tuned Bi-Encoder + mandatory Cross-Encoder fine-tuning |
 
 ## Fine-tuned Bi-Encoder
 
@@ -50,14 +49,21 @@
 
 ## Multi-stage Pipeline
 
-The notebook compares two candidate-generation routes using the same pretrained Cross-Encoder (`cross-encoder/ms-marco-MiniLM-L6-v2`):
+The pipeline has a strict two-stage structure:
 
-1. BM25 retrieves Top-500 candidates; the Cross-Encoder reranks the BM25 Top-50.
-2. BM25 and Dense independently retrieve Top-500 candidates. Weighted Reciprocal Rank Fusion (RRF) combines them into Top-50, which the Cross-Encoder reranks to Top-10.
+1. **Candidate generation**
+   - BM25 retrieves Top-500 from the full catalog.
+   - A Bi-Encoder independently retrieves Top-500 from the full catalog.
+   - Choose the Bi-Encoder source in the notebook: `pretrained` (e.g. Contriever) or `fine_tuned` (a saved checkpoint from the Bi-Encoder LTR experiment).
+   - Weighted Reciprocal Rank Fusion (RRF) merges both rankings into Top-50.
+2. **Trained Cross-Encoder reranking**
+   - The pretrained base `cross-encoder/ms-marco-MiniLM-L6-v2` is always fine-tuned on training-split candidate pairs. The gold item is inserted into each training candidate list if candidate generation missed it; validation candidates are never gold-injected.
+   - The fine-tuned checkpoint is selected by validation Recall@10 and saved under `experiments/runs/<run_id>/cross_encoder_checkpoint/`.
+   - Submission loads that saved fine-tuned checkpoint and reranks the BM25 + Bi-Encoder fused candidates. It never silently falls back to the original pretrained Cross-Encoder.
 
-The Dense retriever searches the full catalog and is not restricted to the BM25 candidate set. The default RRF weight is `HYBRID_ALPHA=0.20` for BM25 and `0.80` for Dense. Dense item embeddings are cached under `cache/hybrid_dense/`; no ANN index or model fine-tuning is used in this pipeline.
+The existing Bi-Encoder LTR training function already saves its Transformer weights, tokenizer, and `training_metadata.json` under `experiments/runs/<run_id>/checkpoint/`. The Multi-stage notebook cell can use the current `BEST_LTR_CHECKPOINT` or discover the latest complete checkpoint with `find_latest_ltr_checkpoint()`. The fine-tuned Bi-Encoder candidate path uses the same joined-five-reviews representation and mean pooling used during its training; the pretrained path retains independent review encoding.
 
-Notebook controls include `HYBRID_DENSE_MODEL_KEY`, `HYBRID_BM25_K`, `HYBRID_DENSE_K`, `HYBRID_FUSION_K`, `HYBRID_ALPHA`, and the Cross-Encoder length/batch settings. Validation metrics and Hybrid Cross-Encoder predictions are recorded under each run directory; the BM25-only Cross-Encoder baseline predictions are saved separately.
+Notebook controls include `HYBRID_BIENCODER_SOURCE`, `HYBRID_BIENCODER_MODEL_KEY`, `HYBRID_BIENCODER_CHECKPOINT`, BM25/Dense/Fusion candidate budgets, RRF alpha, Cross-Encoder epochs, learning rate, batch size, max length, and negatives per query. Dense item embeddings are cached locally under `cache/multistage_dense/`.
 
 ## Experiment tracking
 
@@ -70,6 +76,6 @@ Model checkpoints and large embedding caches are not committed to the repository
 1. 저장소를 실행 환경에 clone하거나 최신 변경사항을 pull합니다.
 2. 프로젝트 root에서 `main.ipynb`를 엽니다.
 3. 위에서부터 실행합니다. Fine-tuned Bi-Encoder, Late Interaction 및 Multi-stage Pipeline은 BM25 baseline을 먼저 실행해야 합니다.
-4. Fine-tuning 셀에서 objective와 negative strategy를 선택합니다.
-5. Multi-stage Pipeline 셀에서 candidate budgets, RRF alpha 및 모델 설정을 조정할 수 있습니다.
-6. 마지막 Submission 섹션에서 `SUBMISSION_METHOD="hybrid_crossencoder"`를 선택하면 동일한 Hybrid → Cross-Encoder 흐름으로 test predictions를 생성합니다.
+4. Bi-Encoder fine-tuning 셀을 실행하면 모델 checkpoint가 `experiments/runs/<run_id>/checkpoint/`에 저장됩니다.
+5. Multi-stage Pipeline 셀에서 `HYBRID_BIENCODER_SOURCE`를 `pretrained` 또는 `fine_tuned`로 선택하고, Cross-Encoder 학습 설정을 조정합니다.
+6. Multi-stage 셀 실행 후 마지막 Submission 섹션에서 `SUBMISSION_METHOD="hybrid_crossencoder"`를 선택하면 저장된 fine-tuned Cross-Encoder로 test predictions를 생성합니다.
