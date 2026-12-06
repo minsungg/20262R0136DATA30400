@@ -19,7 +19,7 @@
 | Zero-shot Bi-Encoder | pretrained embedding 기반 전체 catalog retrieval | 없음 |
 | Fine-tuned Bi-Encoder | BM25 Top-K 후보를 fine-tuned Contriever로 재정렬 | Full Transformer fine-tuning |
 | Fine-tuned Late Interaction | BM25 Top-K 후보를 token-level MaxSim으로 재정렬 | Full Transformer fine-tuning |
-| Hybrid + Cross-Encoder | BM25 Top-500 ∪ full-catalog Contriever Top-500 → weighted RRF Top-50 → pretrained Cross-Encoder Top-10 | Dense / Cross-Encoder 모두 zero-shot |
+| Hybrid + Cross-Encoder | BM25 Top-500 + full-catalog Contriever Top-500 → weighted RRF Top-50 → pretrained Cross-Encoder Top-10 | Dense / Cross-Encoder 모두 zero-shot |
 
 ## Fine-tuned Bi-Encoder
 
