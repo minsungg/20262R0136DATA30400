@@ -1,6 +1,6 @@
 """Evaluation metrics for ranked catalog retrieval."""
 import numpy as np
-from tqdm.auto import tqdm
+from tqdm import tqdm
 
 
 def recall_at_k_single(ranked_items, relevant_items, k=10):
