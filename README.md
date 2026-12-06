@@ -47,7 +47,7 @@
 - Ranked candidates, alpha-sweep results, CE outputs, metrics, and timings are stored under `experiments/runs/<run_id>/`.
 
 This is a zero-shot first implementation. Dense fine-tuning is intentionally kept separate until the hybrid candidate-generation and reranking baseline has been evaluated.
- 
+
 ## Experiment tracking
 
 각 fine-tuning 실행은 `experiments/runs/<run_id>/`에 다음 정보를 기록합니다.
