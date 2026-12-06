@@ -22,7 +22,7 @@ DENSE_MODELS = {
     "contriever_msmarco": {
         "name": "facebook/contriever-msmarco",
         "pooling": "mean",
-        "normalize": False,
+        "normalize": True,
     },
     "msmarco_minilm_l12_cos_v5": {
         "name": "sentence-transformers/msmarco-MiniLM-L12-cos-v5",
@@ -42,7 +42,8 @@ class DenseCatalogRetriever:
     """Full-catalog dense retrieval with persistent FP16 catalog embeddings."""
 
     def __init__(self, catalog, catalog_ids, model_key, max_length=256,
-                 batch_size=64, cache_dir="cache/hybrid_dense"):
+                 batch_size=64, aggregation_top_n=1,
+                 cache_dir="cache/hybrid_dense"):
         if model_key not in DENSE_MODELS:
             raise ValueError(f"Unknown dense model key: {model_key}")
         cfg = DENSE_MODELS[model_key]
@@ -56,6 +57,11 @@ class DenseCatalogRetriever:
         self.device = DEVICE
         self.max_length = int(max_length)
         self.batch_size = int(batch_size)
+        if not 1 <= aggregation_top_n <= 5:
+            raise ValueError(
+                f"aggregation_top_n must be between 1 and 5, got {aggregation_top_n}"
+            )
+        self.aggregation_top_n = int(aggregation_top_n)
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
         self.encoder = AutoModel.from_pretrained(self.model_name).to(self.device).eval()
         self.item_texts = [get_item_text(item) for item in catalog]
@@ -127,16 +133,51 @@ class DenseCatalogRetriever:
         return vectors
 
     @torch.no_grad()
-    def retrieve(self, queries, top_k=500, chunk_size=32):
+    def retrieve(self, queries, top_k=500, chunk_size=8):
+        """Search the full catalog using five independent review embeddings.
+
+        For each product, aggregate the top-N similarities across its five
+        review-level query vectors, matching BiEncoderRetriever semantics.
+        """
+        if top_k < 1 or top_k > len(self.ids):
+            raise ValueError(
+                f"top_k must be between 1 and {len(self.ids)}, got {top_k}"
+            )
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be positive")
+
         predictions, scores_out = {}, {}
-        for start in tqdm(range(0, len(queries), chunk_size),
-                          desc=f"Full-catalog dense retrieval ({self.model_key})"):
-            batch_queries = queries[start:start+chunk_size]
-            texts = [_query_text(q) for q in batch_queries]
-            query_vecs = self._encode(texts, desc="Query encoding")
-            scores = query_vecs @ self.item_embeddings.T
-            values, indices = torch.topk(scores, k=min(top_k, len(self.ids)), dim=1)
-            for offset, (idx, val) in enumerate(zip(indices.cpu().tolist(), values.cpu().tolist())):
+        for start in tqdm(
+            range(0, len(queries), chunk_size),
+            desc=f"Full-catalog dense retrieval ({self.model_key})",
+            unit="query batch",
+        ):
+            batch_queries = queries[start:start + chunk_size]
+            review_texts = [
+                review
+                for query in batch_queries
+                for review in get_query_reviews(query)
+            ]
+            review_embeddings = self._encode(
+                review_texts, desc="Query review encoding"
+            ).view(len(batch_queries), 5, -1)
+
+            # [query, review, catalog_item]
+            review_similarities = torch.einsum(
+                "qrd,nd->qrn", review_embeddings, self.item_embeddings
+            )
+            aggregated_scores = torch.topk(
+                review_similarities,
+                k=self.aggregation_top_n,
+                dim=1,
+            ).values.mean(dim=1)
+            values, indices = torch.topk(
+                aggregated_scores, k=top_k, dim=1
+            )
+
+            for offset, (idx, val) in enumerate(zip(
+                indices.cpu().tolist(), values.float().cpu().tolist()
+            )):
                 qid = batch_queries[offset]["query_id"]
                 predictions[qid] = [self.ids[i] for i in idx]
                 scores_out[qid] = [float(x) for x in val]
@@ -225,7 +266,8 @@ class PretrainedCrossEncoder:
 def run_hybrid_crossencoder_experiment(
     catalog, catalog_ids, queries, qrels, bm25_retriever, dense_model_key,
     bm25_k=500, dense_k=500, hybrid_k=50, alpha=0.2, final_k=10,
-    dense_max_length=256, dense_batch_size=64, dense_chunk_size=32,
+    dense_max_length=256, dense_batch_size=64, dense_chunk_size=8,
+    dense_aggregation_top_n=1,
     cross_encoder_name=DEFAULT_CROSS_ENCODER, cross_encoder_max_length=512,
     cross_encoder_batch_size=32, cache_dir="cache/hybrid_dense",
 ):
@@ -239,7 +281,9 @@ def run_hybrid_crossencoder_experiment(
     t0 = time.perf_counter()
     dense = DenseCatalogRetriever(
         catalog, catalog_ids, dense_model_key, max_length=dense_max_length,
-        batch_size=dense_batch_size, cache_dir=cache_dir,
+        batch_size=dense_batch_size,
+        aggregation_top_n=dense_aggregation_top_n,
+        cache_dir=cache_dir,
     )
     timings["dense_model_and_cache_prepare_sec"] = time.perf_counter()-t0
     cache_info = dict(dense.cache_info)
@@ -309,6 +353,8 @@ def run_hybrid_crossencoder_experiment(
         "hybrid_k": hybrid_k, "alpha_bm25": alpha, "final_k": final_k,
         "dense_pooling": DENSE_MODELS[dense_model_key]["pooling"],
         "dense_normalize": DENSE_MODELS[dense_model_key]["normalize"],
+        "dense_aggregation_top_n": dense_aggregation_top_n,
+        "dense_query_representation": "five_independent_reviews_top_n_mean_similarity",
     }
     return {
         "metrics": metrics, "bm25_candidates": bm25_candidates,
