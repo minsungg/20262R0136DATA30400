@@ -247,7 +247,6 @@ def build_candidate_maps(
 
 
 def _training_examples(queries, candidate_map, catalog_by_id, negatives_per_query, seed):
-    rng = random.Random(seed)
     examples = []
     skipped = 0
     for query in queries:
@@ -258,7 +257,7 @@ def _training_examples(queries, candidate_map, catalog_by_id, negatives_per_quer
         candidates = list(candidate_map.get(qid, []))
         negatives = [x for x in candidates if x != positive_id]
         # Always train on the gold item, even when candidate generation missed it.
-        rng.shuffle(negatives)
+        # Fused candidates are already rank-ordered; take the strongest negatives first.
         negatives = negatives[:negatives_per_query]
         qtext = query_text(query)
         examples.append((qtext, get_item_text(catalog_by_id[positive_id]), 1.0))
@@ -399,7 +398,12 @@ def train_crossencoder_ltr(
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=DEVICE.type, dtype=amp_dtype, enabled=amp_enabled):
                 logits = model.model(**encoded).logits.reshape(-1).float()
-                loss = F.binary_cross_entropy_with_logits(logits, labels)
+                positive_weight = torch.tensor(
+                    [max(1, negatives_per_query)], dtype=torch.float32, device=DEVICE
+                )
+                loss = F.binary_cross_entropy_with_logits(
+                    logits, labels, pos_weight=positive_weight
+                )
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.model.parameters(), 1.0)
@@ -529,7 +533,5 @@ def run_multistage_experiment(
     }
     return {
         "metrics": metrics, "predictions": predictions,
-        "train_candidates": train_candidates,
-        "validation_candidates": validation_candidates,
         "cross_encoder_checkpoint": str(cross_encoder_checkpoint_dir),
     }
