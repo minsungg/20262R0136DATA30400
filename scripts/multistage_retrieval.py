@@ -36,6 +36,33 @@ DENSE_MODELS = {
 DEFAULT_CROSS_ENCODER = "cross-encoder/ms-marco-MiniLM-L6-v2"
 
 
+def checkpoint_fingerprint(checkpoint_path):
+    """Content hash for model, tokenizer, and config files in a saved checkpoint."""
+    if not checkpoint_path:
+        return None
+    path = Path(checkpoint_path)
+    if not path.is_dir():
+        raise FileNotFoundError(f"Bi-Encoder checkpoint directory not found: {path}")
+    digest = hashlib.sha256()
+    relevant_files = sorted(
+        p for p in path.rglob("*")
+        if p.is_file() and (
+            p.name in {"config.json", "training_metadata.json", "tokenizer.json",
+                       "tokenizer_config.json", "special_tokens_map.json",
+                       "vocab.txt", "vocab.json", "merges.txt", "spiece.model"}
+            or p.suffix in {".safetensors", ".bin"}
+        )
+    )
+    if not relevant_files:
+        raise FileNotFoundError(f"No model weights found in checkpoint: {path}")
+    for file_path in relevant_files:
+        digest.update(str(file_path.relative_to(path)).encode())
+        with file_path.open("rb") as handle:
+            for block in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+                digest.update(block)
+    return digest.hexdigest()
+
+
 def query_text(query):
     """The fine-tuned Bi-Encoder was trained on five reviews joined with [SEP]."""
     return " [SEP] ".join(get_query_reviews(query))
@@ -97,29 +124,16 @@ class DenseCandidateRetriever:
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
         self.encoder = AutoModel.from_pretrained(self.model_name).to(self.device).eval()
 
-        checkpoint_fingerprint = None
-        if source == "fine_tuned":
-            checkpoint_digest = hashlib.sha256()
-            for weight_path in sorted(
-                p for p in checkpoint_path.rglob("*")
-                if p.is_file() and (
-                    p.name in {"config.json", "training_metadata.json", "tokenizer.json",
-                               "tokenizer_config.json", "special_tokens_map.json",
-                               "vocab.txt", "vocab.json", "merges.txt", "spiece.model"}
-                    or p.suffix in {".safetensors", ".bin"}
-                )
-            ):
-                checkpoint_digest.update(str(weight_path.relative_to(checkpoint_path)).encode())
-                with weight_path.open("rb") as handle:
-                    for block in iter(lambda: handle.read(8 * 1024 * 1024), b""):
-                        checkpoint_digest.update(block)
-            checkpoint_fingerprint = checkpoint_digest.hexdigest()
+        checkpoint_fingerprint_value = (
+            checkpoint_fingerprint(checkpoint_path) if source == "fine_tuned" else None
+        )
+        self.checkpoint_fingerprint = checkpoint_fingerprint_value
 
         digest = hashlib.sha256()
         settings = {
             "source": source, "model_name": self.model_name,
             "checkpoint_path": self.checkpoint_path,
-            "checkpoint_fingerprint": checkpoint_fingerprint,
+            "checkpoint_fingerprint": checkpoint_fingerprint_value,
             "pooling": self.pooling, "query_mode": self.query_mode,
             "max_length": self.max_length,
             "aggregation_top_n": self.aggregation_top_n,
@@ -287,6 +301,10 @@ def build_candidate_maps(
     return {
         "bm25": bm25_candidates, "dense": dense_candidates,
         "fused": fused, "dense_cache": dense_cache_info,
+        "dense_checkpoint_fingerprint": (
+            checkpoint_fingerprint(dense_checkpoint_path)
+            if dense_source == "fine_tuned" else None
+        ),
     }
 
 
@@ -605,6 +623,7 @@ def run_multistage_experiment(
         pipeline_metadata={
             "dense_source": dense_source, "dense_model_key": dense_model_key,
             "dense_checkpoint_path": str(dense_checkpoint_path) if dense_checkpoint_path else None,
+            "dense_checkpoint_fingerprint": candidate_result["dense_checkpoint_fingerprint"],
             "bm25_k": bm25_k, "dense_k": dense_k, "fusion_k": fusion_k,
             "rrf_alpha": rrf_alpha, "dense_max_length": dense_max_length,
             "dense_aggregation_top_n": dense_aggregation_top_n,
