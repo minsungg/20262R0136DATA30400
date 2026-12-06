@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from transformers import AutoModel, AutoTokenizer, AutoModelForSequenceClassification
-from tqdm.auto import tqdm
+from tqdm import tqdm
 
 from .config import DEVICE
 from .evaluation import evaluate_recall
@@ -151,6 +151,7 @@ class DenseCatalogRetriever:
             range(0, len(queries), chunk_size),
             desc=f"Full-catalog dense retrieval ({self.model_key})",
             unit="query batch",
+            leave=False,
         ):
             batch_queries = queries[start:start + chunk_size]
             review_texts = [
