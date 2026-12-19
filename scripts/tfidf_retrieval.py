@@ -25,30 +25,40 @@ class TFIDFRetriever:
         )
         self.catalog_vectors = self.vectorizer.fit_transform(texts)
 
-    def retrieve_with_scores(self, queries, top_k=10):
-        """Average each item's top-N independent review-to-item cosine scores."""
+    def retrieve_with_scores(self, queries, top_k=10, query_batch_size=64):
+        """Retrieve in bounded query batches to avoid a full test-set similarity matrix."""
         if top_k < 1 or top_k > len(self.ids):
             raise ValueError(f"top_k must be between 1 and {len(self.ids)}, got {top_k}")
-        review_texts = [
-            review for query in queries for review in get_query_reviews(query)
-        ]
-        review_vectors = self.vectorizer.transform(review_texts)
-        similarities = review_vectors @ self.catalog_vectors.T
+        if query_batch_size < 1:
+            raise ValueError("query_batch_size must be positive")
+
         predictions, score_map = {}, {}
-        for i, query in enumerate(queries):
-            review_scores = similarities[i * 5:(i + 1) * 5].toarray()
-            top_review_scores = np.partition(
-                review_scores, kth=5 - self.aggregation_top_n, axis=0
-            )[-self.aggregation_top_n:]
-            averaged = top_review_scores.mean(axis=0)
-            indices = np.argsort(averaged)[::-1][:top_k]
-            qid = query["query_id"]
-            predictions[qid] = [self.ids[j] for j in indices]
-            score_map[qid] = [float(averaged[j]) for j in indices]
+        for start in range(0, len(queries), query_batch_size):
+            query_batch = queries[start:start + query_batch_size]
+            review_texts = [
+                review for query in query_batch for review in get_query_reviews(query)
+            ]
+            review_vectors = self.vectorizer.transform(review_texts)
+            similarities = review_vectors @ self.catalog_vectors.T
+
+            for i, query in enumerate(query_batch):
+                review_scores = similarities[i * 5:(i + 1) * 5].toarray()
+                top_review_scores = np.partition(
+                    review_scores, kth=5 - self.aggregation_top_n, axis=0
+                )[-self.aggregation_top_n:]
+                averaged = top_review_scores.mean(axis=0)
+                indices = np.argsort(averaged)[::-1][:top_k]
+                qid = query["query_id"]
+                predictions[qid] = [self.ids[j] for j in indices]
+                score_map[qid] = [float(averaged[j]) for j in indices]
+
+            del review_texts, review_vectors, similarities
         return predictions, score_map
 
-    def retrieve(self, queries, top_k=10):
-        predictions, _ = self.retrieve_with_scores(queries, top_k=top_k)
+    def retrieve(self, queries, top_k=10, query_batch_size=64):
+        predictions, _ = self.retrieve_with_scores(
+            queries, top_k=top_k, query_batch_size=query_batch_size
+        )
         return predictions
 
 
