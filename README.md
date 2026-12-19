@@ -6,8 +6,8 @@
 >
 > The results are reproduced by running **`main.ipynb` from top to bottom**, not by running the final submission cell on its own.
 >
-> 1. Download the three competition data files and put them in `data/` (see below).
-> 2. Open `main.ipynb` in the repository root and run the notebook cells **in their original order**, starting from Setup. Do not skip the BM25 section: the neural reranking experiments depend on its Top-200 candidate pools.
+> 1. Open `main.ipynb` in the repository root.
+> 2. Run the notebook cells **in their original order**, starting from Setup. Do not skip the BM25 section: the neural reranking experiments depend on its Top-200 candidate pools.
 > 3. To reproduce a fine-tuned neural result, run the corresponding training cell first. **Model checkpoints and embedding caches are not included in this GitHub repository**, so a fresh clone does not contain the artifacts needed to skip training.
 > 4. After the required experiment cells have completed, go to the final Submission section, choose `SUBMISSION_METHOD`, and run its final cell to create the CSV.
 >
@@ -27,7 +27,7 @@ A CUDA-enabled GPU is recommended for fine-tuning and neural retrieval. The code
 
 ### 2. Data
 
-Download the competition data from the Kaggle *Big Data Analysis Final Project 1* competition. Place the following files in the repository's `data/` directory:
+The required competition data files are already included in the repository under `data/`:
 
 ```text
 data/
