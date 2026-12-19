@@ -2,6 +2,17 @@
 
 고려대학교 빅데이터 분석(2026-2R) Final Project
 
+> **IMPORTANT — HOW TO RUN THIS PROJECT**
+>
+> The results are reproduced by running **`main.ipynb` from top to bottom**, not by running the final submission cell on its own.
+>
+> 1. Download the three competition data files and put them in `data/` (see below).
+> 2. Open `main.ipynb` in the repository root and run the notebook cells **in their original order**, starting from Setup. Do not skip the BM25 section: the neural reranking experiments depend on its Top-200 candidate pools.
+> 3. To reproduce a fine-tuned neural result, run the corresponding training cell first. **Model checkpoints and embedding caches are not included in this GitHub repository**, so a fresh clone does not contain the artifacts needed to skip training.
+> 4. After the required experiment cells have completed, go to the final Submission section, choose `SUBMISSION_METHOD`, and run its final cell to create the CSV.
+>
+> Fine-tuning and neural inference are computationally intensive; a CUDA-enabled GPU is strongly recommended. Running on CPU may be very slow. If a cell fails, check that the preceding cells completed successfully and that the data files are in the expected locations before rerunning it.
+
 ## Reproducing the Results
 
 ### 1. Environment
@@ -29,7 +40,7 @@ The notebook validates the expected dataset sizes and schema during setup (50,00
 
 ### 3. Run the Experiments
 
-Open `main.ipynb` from the repository root and execute the cells in order:
+Open `main.ipynb` from the repository root and execute the cells in order. For a clean reproduction, restart the kernel first and use **Run All** (or run each cell sequentially); do not start from the Submission section:
 
 1. **Setup:** install dependencies, load and validate the data, and create the train/validation split.
 2. **TF-IDF and BM25:** run the sparse retrieval baselines.
