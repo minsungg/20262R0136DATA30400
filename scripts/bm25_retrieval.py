@@ -101,28 +101,38 @@ class BM25Retriever:
                 score_map[qid] = [float(score) for _, score in ranked]
             return predictions, score_map
 
-        accumulated = [dict() for _ in queries]
-        review_texts = [review for query in queries for review in get_query_reviews(query)]
-        for start in range(0, len(review_texts), self.review_batch_size):
-            batch_reviews = review_texts[start:start + self.review_batch_size]
-            tokens = bm25s.tokenize(batch_reviews, stopwords="en", show_progress=False)
-            results, scores = self.index.retrieve(
-                tokens, corpus=self.ids, k=candidate_k,
-                show_progress=False, leave_progress=False,
-            )
-            for offset, (item_ids, item_scores) in enumerate(zip(results, scores)):
-                bucket = accumulated[(start + offset) // 5]
-                for item_id, score in zip(item_ids, item_scores):
-                    bucket.setdefault(item_id, []).append(float(score))
-        for query, totals in zip(queries, accumulated):
-            ranked = sorted(
-                ((item_id, sum(sorted(scores, reverse=True)[:self.aggregation_top_n]) / self.aggregation_top_n)
-                 for item_id, scores in totals.items()),
-                key=lambda pair: pair[1], reverse=True
-            )[:top_k]
-            qid = query["query_id"]
-            predictions[qid] = [item_id for item_id, _ in ranked]
-            score_map[qid] = [float(score) for _, score in ranked]
+        # Keep only one bounded group of query-level candidate dictionaries in memory.
+        query_chunk_size = 128
+        for query_start in range(0, len(queries), query_chunk_size):
+            query_batch = queries[query_start:query_start + query_chunk_size]
+            accumulated = [dict() for _ in query_batch]
+            review_texts = [
+                review for query in query_batch for review in get_query_reviews(query)
+            ]
+
+            for start in range(0, len(review_texts), self.review_batch_size):
+                batch_reviews = review_texts[start:start + self.review_batch_size]
+                tokens = bm25s.tokenize(batch_reviews, stopwords="en", show_progress=False)
+                results, scores = self.index.retrieve(
+                    tokens, corpus=self.ids, k=candidate_k,
+                    show_progress=False, leave_progress=False,
+                )
+                for offset, (item_ids, item_scores) in enumerate(zip(results, scores)):
+                    bucket = accumulated[(start + offset) // 5]
+                    for item_id, score in zip(item_ids, item_scores):
+                        bucket.setdefault(item_id, []).append(float(score))
+
+            for query, totals in zip(query_batch, accumulated):
+                ranked = sorted(
+                    ((item_id, sum(sorted(scores, reverse=True)[:self.aggregation_top_n]) / self.aggregation_top_n)
+                     for item_id, scores in totals.items()),
+                    key=lambda pair: pair[1], reverse=True
+                )[:top_k]
+                qid = query["query_id"]
+                predictions[qid] = [item_id for item_id, _ in ranked]
+                score_map[qid] = [float(score) for _, score in ranked]
+
+            del review_texts, accumulated
         return predictions, score_map
 
     def retrieve(self, queries, top_k=10, aggregation_mode=None):
