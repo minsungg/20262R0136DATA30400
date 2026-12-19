@@ -2,37 +2,75 @@
 
 고려대학교 빅데이터 분석(2026-2R) Final Project
 
-## 실행 순서
+## Reproducing the Results
 
-1. `main.ipynb`를 프로젝트 루트에서 열고 셀을 위에서부터 실행합니다.
-2. Setup에서 데이터와 실행 환경을 준비합니다.
-3. TF-IDF와 BM25 baseline을 실행합니다.
-4. Bi-Encoder LTR 및 Late Interaction LTR 셀에서 `OBJECTIVE` / `LI_OBJECTIVE`를 선택해 학습·검증합니다. 선택 가능한 목적함수는 `pointwise`, `pairwise`, `listwise`입니다.
-5. 마지막 Submission 셀에서 `SUBMISSION_METHOD`를 선택하고 실행합니다.
+### 1. Environment
 
-Fine-tuned 모델은 BM25 Top-K 후보를 재정렬하므로 BM25 셀을 먼저 실행해야 합니다.
+Use Python with Jupyter Notebook. Install the project dependencies from the first setup cell in `main.ipynb`:
 
-## 결과 확인
+```bash
+pip install torch transformers bm25s scikit-learn numpy tqdm
+```
 
-- **Validation 성능:** 각 실험 셀의 출력에서 `Recall@10`을 확인합니다.
-- **실험 기록:** `experiments/runs/<run_id>/`에 설정, 로그, metrics, predictions가 저장됩니다.
-- **제출 파일:** Submission 셀 실행 후 프로젝트 루트에 `2022320319_final.csv`가 생성됩니다.
+A CUDA-enabled GPU is recommended for fine-tuning and neural retrieval. The code automatically uses CUDA when available and otherwise falls back to CPU. Install the PyTorch build that matches your CUDA environment if GPU execution is required.
 
-## 실험 구성
+### 2. Data
 
-| 실험 | 방식 |
+Download the competition data from the Kaggle *Big Data Analysis Final Project 1* competition. Place the following files in the repository's `data/` directory:
+
+```text
+data/
+├── catalog.json
+├── train_gold.json
+└── test_queries.json
+```
+
+The notebook validates the expected dataset sizes and schema during setup (50,000 catalog items, 20,000 labeled training queries, and 19,858 test queries). Each query must contain five reviews.
+
+### 3. Run the Experiments
+
+Open `main.ipynb` from the repository root and execute the cells in order:
+
+1. **Setup:** install dependencies, load and validate the data, and create the train/validation split.
+2. **TF-IDF and BM25:** run the sparse retrieval baselines.
+3. **Bi-Encoder LTR:** select `OBJECTIVE` (`pointwise`, `pairwise`, or `listwise`) and run fine-tuning and validation.
+4. **Late Interaction LTR:** select `LI_OBJECTIVE` and run fine-tuning and validation.
+5. **Submission:** set `SUBMISSION_METHOD` and execute the final cell to generate test predictions.
+
+Run the BM25 baseline before either fine-tuned model: neural reranking uses its Top-200 candidates. The default submission method is the fine-tuned listwise Bi-Encoder (`biencoder_ltr`).
+
+### 4. Reproducibility and Artifacts
+
+- The random seed is fixed to **42** for Python, NumPy, and PyTorch. The labeled training data is split into **18,000 training** and **2,000 validation** queries using a deterministic shuffled holdout.
+- Both neural LTR models use `facebook/contriever-msmarco` as the pretrained encoder, full-encoder fine-tuning without a projection head, batch size **64**, maximum sequence length **512**, **5 epochs**, learning rate **1e-4**, and warmup ratio **0.06** by default. The objective can be changed in the notebook.
+- Review-level scores are aggregated using the top **2** reviews by default. BM25 uses the Lucene implementation with `k1=1.5` and `b=0.75`; the neural rerankers use BM25 Top-200 candidate pools.
+- Each experiment writes its configuration, log, metrics, and validation predictions to `experiments/runs/<run_id>/`. The configuration records the Git commit when available.
+- Model checkpoints and embedding caches are intentionally excluded from Git. To reproduce a fine-tuned run from a fresh clone, rerun its training cell; the submission cell loads a saved local checkpoint from `experiments/runs/`.
+- The notebook generates test predictions only in the final Submission section. The default output is `2022320319_final.csv` in the repository root.
+
+Exact numerical results may vary across hardware, CUDA/PyTorch versions, and nondeterministic GPU operations. The seed and fixed validation split make the experiment setup repeatable, but do not guarantee bit-for-bit identical training results.
+
+## Results
+
+- **Validation performance:** check `Recall@10` in each experiment cell.
+- **Experiment records:** `experiments/runs/<run_id>/` contains each run's configuration, logs, metrics, and predictions.
+- **Submission file:** `2022320319_final.csv`.
+
+## Experiment Overview
+
+| Experiment | Method |
 |---|---|
-| TF-IDF | 전체 catalog lexical retrieval |
-| BM25 | 전체 catalog lexical retrieval |
-| Bi-Encoder LTR | BM25 후보를 fine-tuned Contriever로 재정렬 |
-| Late Interaction LTR | BM25 후보를 fine-tuned Contriever의 token-level MaxSim으로 재정렬 |
+| TF-IDF | Full-catalog lexical retrieval |
+| BM25 | Full-catalog lexical retrieval |
+| Bi-Encoder LTR | Rerank BM25 candidates with fine-tuned Contriever |
+| Late Interaction LTR | Rerank BM25 candidates with token-level MaxSim |
 
-## 프로젝트 구조
+## Project Structure
 
-- `main.ipynb`: 실험 실행 및 제출
-- `data/`: 데이터
-- `scripts/`: 검색 모델, 학습, 평가 및 제출 코드
-- `experiments/runs/`: 실험 결과 기록
-- `cache/`: 로컬 임베딩 캐시 (Git 제외)
+- `main.ipynb`: experiment execution and submission
+- `data/`: competition data
+- `scripts/`: retrieval, training, evaluation, and submission code
+- `experiments/runs/`: experiment records
+- `cache/`: local embedding cache (excluded from Git)
 
-모델 checkpoint와 임베딩 캐시는 저장소에 포함하지 않습니다.
+Model checkpoints and embedding caches are not included in the repository.
