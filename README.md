@@ -7,7 +7,7 @@
 > The results are reproduced by running **`main.ipynb` from top to bottom**, not by running the final submission cell on its own.
 >
 > 1. Open `main.ipynb` in the repository root.
-> 2. Run the notebook cells **in their original order**, starting from Setup. Do not skip the BM25 section: the neural reranking experiments depend on its Top-200 candidate pools.
+> 2. Run the notebook cells **in their original order**, starting from Setup. Do not skip the BM25 section: the fine-tuned Bi-Encoder reranker depends on its Top-200 candidate pools.
 > 3. To reproduce a fine-tuned neural result, run the corresponding training cell first. **Model checkpoints and embedding caches are not included in this GitHub repository**, so a fresh clone does not contain the artifacts needed to skip training.
 > 4. After the required experiment cells have completed, go to the final Submission section, choose `SUBMISSION_METHOD`, and run its final cell to create the CSV.
 >
@@ -45,7 +45,7 @@ Open `main.ipynb` from the repository root and execute the cells in order. For a
 1. **Setup:** install dependencies, load and validate the data, and create the train/validation split.
 2. **TF-IDF and BM25:** run the sparse retrieval baselines.
 3. **Bi-Encoder LTR:** select `OBJECTIVE` (`pointwise`, `pairwise`, or `listwise`) and run fine-tuning and validation.
-4. **Late Interaction LTR:** select `LI_OBJECTIVE` and run fine-tuning and validation.
+4. **Late Interaction LTR (optional):** this experiment is preserved as a Markdown code block and is skipped by **Run All**. To run it manually, convert that cell back to a code cell and execute it.
 5. **Submission:** set `SUBMISSION_METHOD` and execute the final cell to generate test predictions.
 
 Run the BM25 baseline before either fine-tuned model: neural reranking uses its Top-200 candidates. The default submission method is the fine-tuned listwise Bi-Encoder (`biencoder_ltr`).
